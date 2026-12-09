@@ -509,6 +509,197 @@ def train_road(epochs=25, batch=32, lr=3e-4, print_every=10, n_images=None):
     print("saved:", NET_PATH)
 
 
+def _add_lighting_aug(img, rng):
+    """Augmentation fotometrica KITTI: ombre d'albero bilanciate + sole diretto/abbagliamento."""
+    h, w = img.shape[:2]
+    out = img.astype(np.float32)
+    noise = np.zeros((h, w), np.float32)
+    for cell in (16, 48):
+        n = rng.random((h // cell + 2, w // cell + 2)).astype(np.float32)
+        noise += cv2.resize(n, (w, h), interpolation=cv2.INTER_CUBIC)
+    noise = cv2.GaussianBlur(noise / 2.0, (0, 0), 3)
+    thr = np.quantile(noise, rng.uniform(0.30, 0.70))
+    patch = np.clip((noise - thr) / rng.uniform(0.03, 0.09) * 0.5 + 0.5, 0.0, 1.0)[..., None]
+    if rng.random() < 0.50:
+        dark = rng.uniform(0.25, 0.58)
+        tint = np.array([0.93, 0.97, 1.04], np.float32)
+        out = out * (1.0 - dark * patch) * (1.0 + (tint - 1.0) * patch)
+    else:
+        boost = rng.uniform(0.18, 0.55)
+        warm = np.array([1.03, 1.01, 0.96], np.float32)
+        out = out * (1.0 + boost * patch) * (1.0 + (warm - 1.0) * patch)
+    gain = rng.uniform(0.84, 1.22) * rng.uniform(0.95, 1.05, size=(1, 1, 3)).astype(np.float32)
+    return np.clip(out * gain, 0, 255).astype(np.uint8)
+
+
+def _curve_bend(img, masks, rng, max_lin=0.08, max_bend=0.24):
+    """Curvatura prospettica non-lineare ancorata alla base (y=H-1): simula curve strette dx/sx
+    (dritta vicino all'auto, piegata verso l'orizzonte) preservando la guida a destra."""
+    h, w = img.shape[:2]
+    lin = float(rng.uniform(-max_lin, max_lin))
+    bend = float(rng.uniform(-max_bend, max_bend))
+    ys = np.arange(h, dtype=np.float32)
+    u = np.clip((h - 1.0 - ys) / (0.54 * h), 0.0, 1.0)
+    dx = (lin * u + bend * (u ** 2)) * w
+    map_x = np.arange(w, dtype=np.float32)[None, :] - dx[:, None]
+    map_y = np.broadcast_to(ys[:, None], (h, w)).copy()
+    img_w = cv2.remap(img, map_x, map_y, interpolation=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REFLECT_101)
+    in_b = ((map_x >= 0.0) & (map_x <= w - 1.0)).astype(np.float32)
+    out_m = [cv2.remap(m.astype(np.float32), map_x, map_y, interpolation=cv2.INTER_NEAREST, borderMode=cv2.BORDER_CONSTANT, borderValue=0.0) for m in masks]
+    for idx in (1, 3, 5):
+        if idx < len(out_m):
+            out_m[idx] = out_m[idx] * in_b
+    return img_w, out_m
+
+
+def finetune_kitti(epochs=12, batch=8, lr_enc=3e-5, lr_dec=1.6e-4, base_path=NET_PATH, out_path=NET_PATH):
+    """Fine-tuning congiunto di road (ch 0) ed ego (ch 1) su KITTI training in vista prospettica:
+    - canale 0 (road): GT reale KITTI su tutte le 289 immagini (anche con flip orizzontale);
+    - canale 1 (ego): GT reale su `um` (senza flip) + distillazione soft BDD100K (clamped su `road_gt`)
+      sui `umm` puliti per preservare divisori e corsie di svolta + pseudo-label geometriche di corsia
+      destra ad alta confidenza (prec >= 0.95) su `uu` + curvatura prospettica non-lineare + L2-SP."""
+    import copy
+    import lane_pipeline as lp
+    import lane_fitting as lf
+    import obstacle_detection as od
+
+    files = list_images()
+    if not files:
+        raise FileNotFoundError(f"No KITTI training images in {ROOT}/training/image_2")
+    device = pick_device()
+    teacher = UNetR18(pretrained=False)
+    teacher.load_state_dict(torch.load(base_path, map_location="cpu", weights_only=True))
+    teacher.to(device).eval()
+    bdd_sd = {k: v.detach().clone().to(device) for k, v in teacher.state_dict().items()}
+    det = od.ObstacleDetector(conf=0.5)
+
+    W, H = IMG_SIZE
+    data = []
+    with torch.no_grad():
+        for f in files:
+            p = Path(f)
+            cat = p.stem.split("_")[0]
+            img = cv2.cvtColor(cv2.imread(f), cv2.COLOR_BGR2RGB)
+            sm = cv2.resize(img, (W, H), interpolation=cv2.INTER_AREA)
+            rd, rv = road_gt(f)
+            rd_s = (cv2.resize(rd.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+            rv_s = (cv2.resize(rv.astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+            t_prob = torch.sigmoid(teacher(to_tensor(sm).to(device))[0, 1]).cpu().numpy()
+            t_ego = (t_prob * rd_s).astype(np.float32)
+            t_mask = np.zeros((H, W), np.float32)
+
+            lg = lane_gt(f)
+            if lg is not None:
+                ln_s = (cv2.resize(lg[0].astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+                lv_s = (cv2.resize(lg[1].astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+                ego_src = "gt"
+            else:
+                calib = ROOT / "training" / "calib" / f"{p.stem}.txt"
+                trap = lp.compute_trapezoid(lp.read_calib(calib))
+                use_distill = False
+                if cat == "umm":
+                    bev, M, _ = lp.brid_eye_view(lp.apply_roi(img, trap), trap)
+                    r_gt_bev = cv2.warpPerspective(rd.astype(np.uint8), M, (bev.shape[1], bev.shape[0]), flags=cv2.INTER_NEAREST) > 0
+                    t_full = cv2.resize(t_prob, (img.shape[1], img.shape[0]))
+                    e_t_bev = (cv2.warpPerspective(t_full, M, (bev.shape[1], bev.shape[0])) > ROAD_THR) & r_gt_bev
+                    er = float(e_t_bev.sum() / max(r_gt_bev.sum(), 1))
+                    w_med = float(np.median(e_t_bev.sum(1)[e_t_bev.any(1)]) / lp.PX_PER_M) if e_t_bev.any() else 0.0
+                    use_distill = e_t_bev.sum() >= 500 and er <= 0.55 and w_med <= 4.8
+                if use_distill:
+                    ln_s = np.zeros((H, W), np.float32)
+                    lv_s = (rv_s * (1.0 - rd_s)).astype(np.float32)
+                    t_mask = rv_s.copy()
+                    ego_src = "umm_distill"
+                else:
+                    M, M_inv, thresh, guide = lp.lane_pipeline(calib, img, raw_dets=det.detect(img))
+                    out = lf.lane_fitting(thresh, img, M_inv, guide)
+                    alt = str(out.get("alt") or "")
+                    roi_m = np.zeros(img.shape[:2], dtype=np.uint8)
+                    cv2.fillPoly(roi_m, [trap.astype(np.int32)], 1)
+                    roi_b = roi_m > 0
+                    ok_ps = (
+                        "pred_mask" in out and "fallback" not in alt and "mask-left" not in alt
+                        and float(((out["pred_mask"] & rv) & rd).sum() / max((out["pred_mask"] & rv).sum(), 1)) >= 0.95
+                        and int(out["pred_mask"].sum()) >= 3000
+                    )
+                    if ok_ps:
+                        ln_s = (cv2.resize((out["pred_mask"] & rd & roi_b).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+                        lv_s = (cv2.resize((rv & (roi_b | (~rd))).astype(np.uint8), (W, H), interpolation=cv2.INTER_NEAREST) > 0).astype(np.float32)
+                        ego_src = "pseudo"
+                    else:
+                        ln_s = np.zeros((H, W), np.float32)
+                        lv_s = (rv_s * (1.0 - rd_s)).astype(np.float32)
+                        ego_src = "neg"
+            data.append((cat, sm, rd_s, rv_s, ln_s, lv_s, ego_src, t_ego, t_mask))
+
+    net = copy.deepcopy(teacher).to(device)
+    enc_names = ("stem.", "l1.", "l2.", "l3.", "l4.")
+    enc = [p for n, p in net.named_parameters() if n.startswith(enc_names)]
+    dec = [p for n, p in net.named_parameters() if not n.startswith(enc_names)]
+    opt = torch.optim.AdamW([{"params": enc, "lr": lr_enc}, {"params": dec, "lr": lr_dec}], weight_decay=0.0)
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=epochs, eta_min=5e-6)
+    rng = np.random.default_rng(42)
+    torch.manual_seed(42)
+
+    for ep in range(1, epochs + 1):
+        net.train()
+        order = rng.permutation(len(data))
+        starts = [s for s in range(0, len(order), batch) if min(batch, len(order) - s) >= 2]
+        tot = 0.0
+        for s in starts:
+            xs, yr_l, mr_l, yeg_l, meg_l, yep_l, mep_l, yd_l, md_l = [], [], [], [], [], [], [], [], []
+            for idx in order[s:s + batch]:
+                cat, im, rd, rv, ln, lv, src, te, tm = data[idx]
+                if rng.random() < 0.65:
+                    im = _add_lighting_aug(im, rng)
+                if rng.random() < (0.40 if cat == "umm" else 0.60):
+                    if cat == "umm":
+                        im, (rd, rv, ln, lv, te, tm) = _curve_bend(im, (rd, rv, ln, lv, te, tm), rng, 0.05, 0.12)
+                    else:
+                        im, (rd, rv, ln, lv, te, tm) = _curve_bend(im, (rd, rv, ln, lv, te, tm), rng, 0.08, 0.24)
+                if rng.random() < 0.45:
+                    sc = rng.uniform(0.88, 1.00)
+                    nh, nw = max(16, int(round(H * sc))), max(16, int(round(W * sc)))
+                    y0, x0 = int(rng.integers(0, max(1, H - nh + 1))), int(rng.integers(0, max(1, W - nw + 1)))
+                    im = cv2.resize(im[y0:y0 + nh, x0:x0 + nw], (W, H), interpolation=cv2.INTER_LINEAR)
+                    rd, rv, ln, lv, te, tm = [cv2.resize(m[y0:y0 + nh, x0:x0 + nw], (W, H), interpolation=cv2.INTER_NEAREST) for m in (rd, rv, ln, lv, te, tm)]
+                if rng.random() < 0.25:
+                    im, rd, rv = im[:, ::-1].copy(), rd[:, ::-1].copy(), rv[:, ::-1].copy()
+                    ln, lv, te, tm = np.zeros_like(ln), np.zeros_like(lv), np.zeros_like(te), np.zeros_like(tm)
+                xs.append(to_tensor(np.ascontiguousarray(im)))
+                z0 = np.zeros((H, W), np.float32)
+                eg_y, eg_m = (ln, lv) if src == "gt" else (z0, z0)
+                ep_y, ep_m = (z0, z0) if src == "gt" else (ln, lv)
+                for dst, arr in ((yr_l, rd), (mr_l, rv), (yeg_l, eg_y), (meg_l, eg_m), (yep_l, ep_y), (mep_l, ep_m), (yd_l, te), (md_l, tm)):
+                    dst.append(torch.from_numpy(np.ascontiguousarray(arr))[None, None])
+            x = torch.cat(xs).to(device)
+            yr, mr, yeg, meg, yep, mep, yd, md = (torch.cat(a).to(device) for a in (yr_l, mr_l, yeg_l, meg_l, yep_l, mep_l, yd_l, md_l))
+            lg = net(x)
+            loss = masked_dice_bce(lg[:, :1], yr, mr)
+            if meg.sum() > 0:
+                loss = loss + 1.5 * masked_dice_bce(lg[:, 1:], yeg, meg)
+            if mep.sum() > 0:
+                loss = loss + 0.9 * masked_dice_bce(lg[:, 1:], yep, mep)
+            if md.sum() > 0:
+                bce_d = nn.functional.binary_cross_entropy_with_logits(lg[:, 1:], yd, reduction="none")
+                loss = loss + 0.65 * (bce_d * md).sum() / md.sum().clamp(min=1.0)
+            loss = loss + 0.15 * nn.functional.relu(torch.sigmoid(lg[:, 1:]) - torch.sigmoid(lg[:, :1]).detach()).mean()
+            l2sp = sum((4e-4 if n.startswith(enc_names) else 1e-4) * (p - bdd_sd[n]).pow(2).sum() for n, p in net.named_parameters())
+            loss = loss + l2sp
+            opt.zero_grad()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(net.parameters(), 2.0)
+            opt.step()
+            tot += loss.item()
+        sched.step()
+        print(f"finetune epoch {ep}/{epochs}: loss {tot / max(len(starts), 1):.4f}", flush=True)
+
+    torch.save({k: v.cpu() for k, v in net.state_dict().items()}, out_path)
+    _nets.clear()
+    print("saved:", out_path)
+    return net.cpu()
+
+
 @torch.no_grad()
 def eval_ego_kitti(net_path=EGO_PATH):
     """Ego-lane IoU of a BDD-trained net on the KITTI images that have lane GT (um_*), perspective view."""

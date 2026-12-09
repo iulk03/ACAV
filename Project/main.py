@@ -13,7 +13,7 @@ import obstacle_detection as od
 BASE_DIR = Path(__file__).resolve().parent
 ROOT = BASE_DIR / "data_road"
 OUT_DIR = BASE_DIR / "debug_images"
-SET = "training"     # "training" oppure "testing"
+SET = "testing"     # "training" oppure "testing"
 OUT_DIR.mkdir(parents=True, exist_ok=True)
 
 OPTIONS = (
@@ -32,18 +32,17 @@ if OUT_DIR.is_dir() and next(OUT_DIR.iterdir(), None) is None:
 # number --> one image
 # None   --> all the images of the specificied type
 # 'w'    --> only wrongly detected images
-SINGLE = 'w'
+SINGLE = None
 TYPE = 0        # 0 = um, 1 = umm, 2 = uu
 ALL = True      # True to process all the images (um, umm, uu)
-DEBUG = not ALL and SINGLE is not None   # full debug images only when few images are processed
-DEBUG = True
+DEBUG = not ALL and SINGLE is not None  # full debug images only when few images are processed
+
 wrong = {
-    "um": [44],
+    "um": [],
     "umm": [],
-    "uu": [6, 7, 8, 17, 27, 29, 69, 71, 92, 93, 94, 97],
+    "uu": [],
 }
 
-marks = {}          # type -> [(img_idx, interior marking support)]
 supports = {}       # type -> [(img_idx, max candidate support)]
 
 # Inizializza detector COCO (torchvision) una sola volta
@@ -74,12 +73,6 @@ def ego_width_stats():
 
 
 def report():
-    for t, res in marks.items():
-        m = np.array([r[1] for r in res if r[1] >= 0])
-        if len(m):
-            print(f"[{t}] interior marking support: min {m.min():.0f}, p25 {np.percentile(m, 25):.0f}, median {np.median(m):.0f}, p75 {np.percentile(m, 75):.0f}, max {m.max():.0f}; "
-                  f"{(m < lf.MARKING_MIN_SUPPORT).sum()}/{len(m)} under the gate ({lf.MARKING_MIN_SUPPORT:.0f})")
-    print()
     for t, res in supports.items():
         m = np.array([r[1] for r in res])
         print(f"[{t}] max candidate support: min {m.min():.0f}, p25 {np.percentile(m, 25):.0f}, median {np.median(m):.0f}, p75 {np.percentile(m, 75):.0f}, max {m.max():.0f}")
@@ -120,9 +113,6 @@ def execute(img_idx, img_type):
         iou_txt += f", road_frac: {out['road_frac']:.2f}" + (f" [ALT: {out['alt']}]" if out.get("alt") else "")
     sup = out.get("supports", [])
     supports.setdefault(img_type, []).append((img_idx, sup[0] if sup else 0.0))
-    ms = out.get("marking_support")
-    marks.setdefault(img_type, []).append((img_idx, -1.0 if ms is None else ms))
-    iou_txt += f", marks: {'n/a' if ms is None else f'{ms:.0f}'}" + (" [NO MARKS]" if out.get("no_marks") else "")
     src = (out.get("guide") or {}).get("source")
     iou_txt += f", guide: {src}, supp: [{', '.join(f'{s:.0f}' for s in sup[:3])}]"
 

@@ -3,92 +3,56 @@ import numpy as np
 import cv2
 from lane_pipeline import X_RANGE, Z_RANGE, PX_PER_M
 
-# ---------------- parametri RANSAC (Ottimizzati per Canny) ----------------
-MARGIN_PX = 6               # esclude i pixel troppo vicini ai bordi
-INLINER_TRESHOLD_M = 0.06    # soglia in metri per essere inlier
-MIN_SEPARATION_M = 4.0      # distanza minima in z tra i due punti
-SUCCESS_PROBABILITY = 0.99  #
-MAX_ITER = 500              #
-MIN_INLIERS = 25            # ridotto per adattarsi al bordo Canny a 1 pixel
-MAX_SLOPE = 0.5             # pendenza massima (x = a*z + b), usata se non c'e' direzione di riferimento
+# ---------------- 1) Estrazione rette: RANSAC e voto direzionale ----------------
+MARGIN_PX = 6               # esclude i pixel troppo vicini ai bordi della BEV
+INLINER_TRESHOLD_M = 0.06   # soglia in metri per essere inlier
+MIN_SEPARATION_M = 4.0      # estensione minima in z per coppia RANSAC e rifinitura pendenza
+SUCCESS_PROBABILITY = 0.99  # probabilita' di successo RANSAC
+MAX_ITER = 500              # iterazioni massime RANSAC
+MIN_INLIERS = 25            # punti minimi per retta / parabola
+MAX_SLOPE = 0.55            # pendenza massima plausibile |dx/dz| (~29 gradi)
+SLOPE_TOL = 0.10            # scarto massimo di pendenza da riferimento o tra i due bordi
+DIR_AGREE = 0.15            # scarto massimo di pendenza tra bordi sinistro e destro di una maschera
 
-# ---------------- direzione di riferimento dalla maschera ----------------
-SLOPE_TOL = 0.08            # scarto massimo (in pendenza) dalla direzione della maschera (~4.6 gradi)
-DIR_AGREE = 0.15            # se i due bordi della maschera differiscono di piu', uno dei due e' inaffidabile
+N_CANDIDATES = 5            # numero massimo di rette candidate da estrarre
+VOTE_BIN_M = 0.10           # larghezza dei bin dell'istogramma laterale raddrizzato
+VOTE_MIN_ROWS = 20          # righe BEV distinte minime per avere un picco candidato
+VOTE_NMS_M = 0.35           # soppressione non-massimi e semi-larghezza banda di purezza (m)
+VOTE_BAND_M = 0.15          # banda attorno al picco / modello parabolico per rifinitura e crescita
 
-# ---------------- voto a direzione fissa (al posto di RANSAC per le candidate) ----------------
-USE_VOTING = True           # False -> torna al RANSAC con slope_ref (per confrontare le due versioni)
-VOTE_BIN_M = 0.1            # larghezza dei bin dell'istogramma della posizione laterale "raddrizzata"
-VOTE_MIN_ROWS = 20          # righe BEV distinte (a ~30 px/m: 20 righe ~ 0.7 m di linea) per avere una candidata
-VOTE_NMS_M = 0.3            # due candidate non possono stare piu' vicine di cosi'
-VOTE_BAND_M = 0.15          # semi-larghezza della banda di punti attorno al picco, usata per rifinire la retta
-VOTE_REFINE_TOL = 0.1      # la pendenza rifinita non puo' scostarsi di piu' di cosi' da quella della maschera
-VOTE_REFINE_SPAN_M = 4.0    # estensione minima in z dei punti per rifinire anche la pendenza (i tratteggi corti tengono quella della maschera)
-VOTE_REFINE_BAND_M = 0.08   # per rifinire la pendenza si usano solo i punti entro questa distanza dalla retta preliminare
-VOTE_WIDE_M = 0.35          # banda larga per misurare la rettilineita': una crepa sinuosa esce dalla banda stretta, una linea no
+# ---------------- 2) Fit parabolico e traiettoria ----------------
+MIN_POLY_SPAN_FRAC = 0.35   # frazione minima della profondita' BEV per accettare una parabola
+MAX_CURVATURE = 0.05        # curvatura massima |kappa| [1/m] (R >= 20 m)
+CURV_AGREE = 0.01           # differenza massima |c_sx - c_dx| (e curvatura minima per bordi maschera)
+LOOKAHEAD_M = 10.0          # distanza del punto target rosso sulla mezzeria
+EGO_Z_M = 0.0               # posizione longitudinale del veicolo
+CAM_MERGE_Z_M = 12.0        # distanza z entro cui la traiettoria si raccorda alla mezzeria corsia
+CAM_DRAW_START_Z_M = 4.5    # inizio disegno della traiettoria in avanti
 
-# ---------------- parabola (curve) - dal secondo file ----------------
-MIN_POLY_POINTS = 25         # min support points to fit a quadratic on a boundary
-MIN_POLY_SPAN_FRAC = 0.35        # support points must span at least this fraction of the BEV depth
-MAX_CURVATURE = 0.05            # 1/m: |kappa| above this (R < 20 m) is treated as a bad fit -> straight line
-CURV_AGREE = 0.01               # max |c_left - c_right| (x = c*z^2 + ...); otherwise both boundaries stay straight
-CURVE_BAND_M = 0.15             # band around the CURRENT model (line, then parabola) used to grow the support of a boundary along a curve
-CURVE_GROW_ITER = 4             # growth iterations (each one widens the z window by CURVE_GROW_STEP_M per side)
-CURVE_GROW_STEP_M = 2.0         # z window growth per side and per iteration (m)
-LOOKAHEAD_M = 10.0              # distance from the vehicle of the red target point on the centreline
-EGO_Z_M = 0.0                   # vehicle position along z
-CAM_MERGE_Z_M = 12.0            # distanza z entro cui la traiettoria allineata alla camera converge alla mezzeria corsia
-CAM_DRAW_START_Z_M = 4.5        # inizio disegno della traiettoria in avanti (dal bordo inferiore della camera)
+# ---------------- 3) Selezione unificata della corsia ego ----------------
+Z_REF = 0.5 * (Z_RANGE[0] + Z_RANGE[1])
+LANE_WIDTH_M = 3.2          # larghezza nominale di una corsia (m)
+LANE_W_MIN = 2.35           # larghezza minima plausibile (m)
+LANE_W_MAX = 4.2            # larghezza massima senza conferma della guida ego (m)
+EGO_GUIDE_MAX_W_M = 5.5     # oltre questa larghezza (p75) la maschera ego copre tutta la strada -> declassata
+MASK_MIN_ROWS = 40          # righe minime valide per fittare un bordo di maschera
+CAR_TOL_M = 0.15            # tolleranza laterale per il vincolo di auto dentro la corsia (m)
+HALF_CAR_M = 0.70           # semi-larghezza minima attorno a x=0 per lati stimati e ostacoli laterali (m)
+W_SUPPORT_CAP = 220.0       # tetto al supporto pesato di una singola retta
+W_CENTER = 55.0             # penalita' per metro di scostamento del centro corsia dal veicolo
+W_WIDTH = 120.0             # penalita' per metro di scostamento da LANE_WIDTH_M
+W_GUIDE = 80.0              # penalita' per metro di disaccordo con i bordi della guida ego
+GUIDE_REJECT_M = 1.0        # scarto massimo (m) ammesso rispetto a una guida ego affidabile
+ROAD_MIN_FRAC = 0.70        # frazione minima della corsia che deve ricadere nella road_mask
+W_ROAD = 300.0              # penalita' per frazione fuori strada (oltre una tolleranza di bordo del 5%)
 
-# ---------------- parametri di scelta della coppia ----------------
-N_CANDIDATES = 5            # quante rette candidate cercare
-Z_REF = 0.5 * (Z_RANGE[0] + Z_RANGE[1])   # z di riferimento per la posizione laterale
-LANE_W_MIN = 2.0            # larghezza minima plausibile della corsia (m)
-LANE_W_MAX = 4.2            # max plausible lane width (m): wide intersections
-SLOPE_DELTA_MAX = 0.1       # differenza massima di pendenza tra le due rette
-W_CENTER = 55.0             # weak penalty for a lane not centred on the car
-W_WIDTH = 120.0              # penalty per metre away from LANE_WIDTH_M
-LANE_WIDTH_M = 3.2          # larghezza di default per il ripiego
-MASK_EDGE_MARGIN_PX = 4     # border columns closer than this to the BEV side are fake (clipped by the ROI)
-MASK_MIN_ROWS = 40          # min number of rows with a valid border point
-
-
-CAR_TOL_M = 0.50            # car (x=0) must lie between the two lines, within this tolerance
-W_SUPPORT_CAP = 220.0       # cap on the weighted inlier support of a single line
-W_GUIDE = 80.0              # penalty per metre of disagreement with the guide border (lane guide only)
-W_ASYM_GUIDE = 80.0         # penalty when an estimated-side pair has its real line > 2 m from nearest guide border
-GUIDE_TOL_M = 0.6           # max distance for a candidate to be considered "matching" an ego-lane guide border
-ROAD_GUIDE_TOL_M = 1.5      # wider tolerance for road-mask guide borders (borders are less precise than ego-lane)
-GUIDE_REJECT_M = 1.0         # a pair whose border is further than this from the (lane) guide border is rejected outright
-
-
-# ---------------- verifica corsia vs maschera strada (post-hoc) ----------------
-ROAD_OK_FRAC = 0.75         # sopra questa frazione di poligono sulla strada: la scelta resta com'e'
-ROAD_GOOD_FRAC = 0.85       # un'alternativa "buona" deve avere almeno questa frazione sulla strada...
-ROAD_GAIN_GOOD = 0.10       # ...e migliorare di almeno questo rispetto alla scelta originale
-ROAD_GAIN_ANY = 0.20        # se nessuna arriva a ROAD_GOOD_FRAC: la migliore passa solo con questo guadagno
-ROAD_OK_FRAC_STRONG = 0.50  # soglia piu' bassa per una coppia di linee vere e ben supportate: non la si sostituisce con bordi maschera
-STRONG_PAIR_SUPPORT = 100.0 # supporto pesato minimo di ciascuna delle due linee per considerare la coppia "forte"
-
-# ---------------- guida ego troppo larga ----------------
-EGO_GUIDE_MAX_W_M = 6.0     # se la maschera ego e' piu' larga (mediana per riga) non e' una corsia: la guida viene declassata a strada,
-                            # i suoi bordi non vengono usati e la direzione si cerca con RANSAC senza vincolo (NON calibrato)
-
-
-# ---------------- gate "ci sono marcature?" (solo vernice, lontano dai bordi strada) ----------------
-INTERIOR_ERODE_M = 0.8      # la road_mask viene erosa di questo: bordo asfalto/erba, cordoli e ombre di bordo escono
-MARKING_MIN_SUPPORT = 70.0  # supporto pesato minimo di una linea INTERNA alla strada; sotto -> niente marcature
-
-
-# ---------------- integrazione obstacle detection ----------------
+# ---------------- 4) Integrazione ostacoli ----------------
 OBS_BORDER_TOL_PX = 2       # tolleranza (px) attorno a obs_body per ignorare i rientri della U-Net
-W_OBS_SLICE = 250.0         # forte penalita' se un bordo corsia attraversa fisicamente un veicolo
-W_OBS_PARKED = 120.0        # penalita' se una corsia troppo larga ingloba un veicolo laterale/parcheggiato
-OBS_CENTER_TOL_M = 0.9      # veicoli con |x| < questa soglia sono considerati nella corsia ego (non penalizzati)
+W_OBS_SLICE = 250.0         # penalita' se un bordo corsia attraversa fisicamente un veicolo
+W_OBS_PARKED = 120.0        # penalita' se una corsia ingloba un veicolo laterale/parcheggiato
 
-MAX_CAND_DIST_FROM_CAR = 3.5  # m — una striscia di corsia vera non può essere a più di 3.5 m dall'auto
-SHARP_TURN_SLOPE = 0.6        # sopra questa soglia la direzione dalla maschera non è affidabile per la BEV
-MAX_CENTER_OFFSET_M = 2.5     # la mezzeria corsia non può essere a più di 2.5 m dall'auto (sanity check traiettoria)
+N_ROWS = int(round((Z_RANGE[1] - Z_RANGE[0]) * PX_PER_M))
+_Z_ROW = Z_RANGE[1] - np.arange(N_ROWS) / PX_PER_M
 
 
 # ---------------- da immagine binaria a coordinate strada ----------------
@@ -102,7 +66,16 @@ def points_in_meters(img_tresh, px_per_m=PX_PER_M, x_range=X_RANGE, z_range=Z_RA
     return dict(x=x, z=z)
 
 
-# ---------------- RANSAC (una retta) ----------------
+def near_weights(pts):
+    """Per-point weight: 3.0 at the closest z, linearly down to 1.0 at the farthest z."""
+    t = (Z_RANGE[1] - pts[:, 1]) / (Z_RANGE[1] - Z_RANGE[0])
+    return 1.0 + 2.0 * np.clip(t, 0.0, 1.0)
+
+
+W_ROW = near_weights(np.column_stack((np.zeros(N_ROWS), _Z_ROW)))
+
+
+# ---------------- RANSAC e voto direzionale (estrazione rette candidate) ----------------
 def n_iteration(p, w, n_points=2):
     w_n = w ** n_points
     if w_n >= 1.0:
@@ -117,25 +90,11 @@ def line_distance(points, a, b):
 
 
 def slope_ok(a, slope_ref=None, max_slope=MAX_SLOPE, tol=SLOPE_TOL):
-    """Senza direzione di riferimento vale il limite assoluto, altrimenti la pendenza deve essere vicina a slope_ref."""
-    if slope_ref is None:
-        return abs(a) <= max_slope
-    return abs(a - slope_ref) <= tol
+    return abs(a) <= max_slope if slope_ref is None else abs(a - slope_ref) <= tol
 
 
-def line_fit(p1, p2, separation=MIN_SEPARATION_M, max_slope=MAX_SLOPE, slope_ref=None):
-    (x1, z1), (x2, z2) = p1, p2
-    dz = z2 - z1
-    if abs(dz) < separation:
-        return None
-    a = (x2 - x1) / dz
-    if not slope_ok(a, slope_ref, max_slope):
-        return None
-    return a, x1 - a * z1
-
-
-def ransac(points, threshold=INLINER_TRESHOLD_M, min_inliers=MIN_INLIERS, max_iter=MAX_ITER, p=SUCCESS_PROBABILITY,
-           max_slope=MAX_SLOPE, sep_min=MIN_SEPARATION_M, seed=0, slope_ref=None):
+def ransac(points, threshold=INLINER_TRESHOLD_M, min_inliers=MIN_INLIERS, max_iter=MAX_ITER,
+           p=SUCCESS_PROBABILITY, max_slope=MAX_SLOPE, sep_min=MIN_SEPARATION_M, seed=0, slope_ref=None):
     N = len(points)
     if N < max(2, min_inliers):
         return None
@@ -145,15 +104,19 @@ def ransac(points, threshold=INLINER_TRESHOLD_M, min_inliers=MIN_INLIERS, max_it
     while n_iter < min(k, max_iter) and attempts < 50 * max_iter:
         attempts += 1
         i, j = rng.integers(0, N, size=2)
-        line = line_fit(points[i], points[j], separation=sep_min, max_slope=max_slope, slope_ref=slope_ref)
-        if line is not None:
-            a, b = line
-            n_iter += 1
-            inliers = line_distance(points, a, b) <= threshold
-            n_inliers = int(inliers.sum())
-            if n_inliers > n_best:
-                best, n_best, best_mask = (a, b), n_inliers, inliers
-                k = n_iteration(p, n_best / N)
+        dz = points[j, 1] - points[i, 1]
+        if abs(dz) < sep_min:
+            continue
+        a = (points[j, 0] - points[i, 0]) / dz
+        if not slope_ok(a, slope_ref, max_slope):
+            continue
+        b = points[i, 0] - a * points[i, 1]
+        n_iter += 1
+        inliers = line_distance(points, a, b) <= threshold
+        n_inliers = int(inliers.sum())
+        if n_inliers > n_best:
+            best, n_best, best_mask = (a, b), n_inliers, inliers
+            k = n_iteration(p, n_best / N)
     if best is None or n_best < min_inliers:
         return None
     a, b = np.polyfit(points[best_mask, 1], points[best_mask, 0], 1)
@@ -165,45 +128,25 @@ def ransac(points, threshold=INLINER_TRESHOLD_M, min_inliers=MIN_INLIERS, max_it
     return dict(a=float(a), b=float(b), inliers=best_mask, n_iter=n_iter)
 
 
-# ---------------- candidati multipli e scelta della coppia ----------------
-def x_at(line, z=Z_REF):
-    return line["a"] * z + line["b"]
+def score_candidate(pts, rows_all, a, b):
+    """Supporto pesato per una retta candidata: righe distinte pesate per distanza * purezza^2.
+    La purezza (punti inlier / punti nella banda +-VOTE_NMS_M) penalizza ombre maculate, crepe e zigzag."""
+    d = line_distance(pts, a, b)
+    inl = d <= INLINER_TRESHOLD_M
+    if not inl.any():
+        return None
+    rows_in = np.unique(rows_all[inl])
+    in_z = (rows_all >= rows_in.min()) & (rows_all <= rows_in.max())
+    n_wide = int(((d <= VOTE_NMS_M) & in_z).sum())
+    purity = int(inl.sum()) / max(n_wide, 1)
+    return dict(a=float(a), b=float(b), inliers=inl, n_iter=0, w_inl=float(W_ROW[rows_in].sum()) * purity ** 2)
 
 
-def x_car(line):
-    """Lateral position of the line at z=0 (where the car is), not at Z_REF: matters when the camera is yawed."""
-    return line["b"]
-
-
-def car_inside(l, r):
-    z_near = Z_RANGE[0]
-    xl_near = l["a"] * z_near + l["b"]
-    xr_near = r["a"] * z_near + r["b"]
-    xl_mid = 0.5 * (l["b"] + xl_near)
-    xr_mid = 0.5 * (r["b"] + xr_near)
-    a_mean = 0.5 * (l["a"] + r["a"])
-    tol_l = CAR_TOL_M + max(0.0, 0.5 * a_mean * z_near)
-    tol_r = CAR_TOL_M + max(0.0, -0.5 * a_mean * z_near)
-    return (xl_near < tol_l and xr_near > -tol_r) and (xl_mid < CAR_TOL_M and xr_mid > -CAR_TOL_M)
-
-
-def _is_right_side(line, gl=None, gr=None, a_ref=None):
-    """True if `line` is on the right side of the ego lane (relative to ego guide or road direction at z_mid)."""
-    if gl is not None and gr is not None:
-        return x_at(line) > 0.5 * (x_at(gl) + x_at(gr))
-    z_shift = Z_REF - 0.5 * Z_RANGE[0]
-    return (x_at(line) - (a_ref or 0.0) * z_shift) > 0.0
-
-
-def near_weights(pts):
-    """Per-point weight: `gain` at the closest z, linearly down to 1.0 at the farthest z."""
-    t = (Z_RANGE[1] - pts[:, 1]) / (Z_RANGE[1] - Z_RANGE[0])      # 1 near the camera, 0 far
-    return 1.0 + 2.0 * np.clip(t, 0.0, 1.0)
-
-
-def find_candidates(points, n=N_CANDIDATES, threshold=INLINER_TRESHOLD_M, slope_ref=None):
+def find_candidates(points, n=N_CANDIDATES, slope_ref=None):
+    if len(points) < MIN_INLIERS:
+        return []
+    rows_all = np.clip(np.round((Z_RANGE[1] - points[:, 1]) * PX_PER_M).astype(int), 0, N_ROWS - 1)
     cands = []
-    w = near_weights(points)
     remaining = np.arange(len(points))
     for _ in range(n):
         if len(remaining) < MIN_INLIERS:
@@ -212,32 +155,22 @@ def find_candidates(points, n=N_CANDIDATES, threshold=INLINER_TRESHOLD_M, slope_
         r = ransac(sub, slope_ref=slope_ref)
         if r is None:
             break
-        full_mask = np.zeros(len(points), dtype=bool)
-        full_mask[remaining[r["inliers"]]] = True
-        r["inliers"] = full_mask
-        r["w_inl"] = float(w[full_mask].sum())
-        cands.append(r)
-        near = line_distance(sub, r["a"], r["b"]) <= 2 * threshold
-        remaining = remaining[~near]
+        cand = score_candidate(points, rows_all, r["a"], r["b"])
+        if cand is not None:
+            cand["n_iter"] = r["n_iter"]
+            cands.append(cand)
+        remaining = remaining[line_distance(sub, r["a"], r["b"]) > VOTE_NMS_M]
     return cands
 
 
-N_ROWS = int(round((Z_RANGE[1] - Z_RANGE[0]) * PX_PER_M))
-_Z_ROW = Z_RANGE[1] - np.arange(N_ROWS) / PX_PER_M
-W_ROW = near_weights(np.column_stack((np.zeros(N_ROWS), _Z_ROW)))      # peso di ogni riga BEV (vicino = piu' peso)
-
-
 def vote_candidates(pts, a_ref, n=N_CANDIDATES):
-    """Candidate lines with the direction guided by a_ref (slope of the mask).
-    u = x - a_ref*z is the lateral position 'straightened' along the road direction: every line parallel to the road
-    has a constant u. An histogram of u, counting DISTINCT BEV rows (not points) per bin, gives one peak per line.
-    Dashed lines are short but cover many rows; cracks and shadow borders are sinuous, so they spread over many bins.
-    """
+    """Candidate lines guided by road slope a_ref via straightened lateral histogram u = x - a_ref * z."""
     if len(pts) < VOTE_MIN_ROWS:
         return []
     rows_all = np.clip(np.round((Z_RANGE[1] - pts[:, 1]) * PX_PER_M).astype(int), 0, N_ROWS - 1)
     remaining = np.ones(len(pts), dtype=bool)
     cands = []
+    a_paint = None
     for _ in range(n):
         rem_pts = pts[remaining]
         if len(rem_pts) < VOTE_MIN_ROWS:
@@ -248,456 +181,69 @@ def vote_candidates(pts, a_ref, n=N_CANDIDATES):
         bins = ((u - u0) / VOTE_BIN_M).astype(int)
         nb = int(bins.max()) + 1
 
-        occ = np.zeros((nb + 2, N_ROWS), bool)             # occupied (bin, row) cells, padded by one bin per side
+        occ = np.zeros((nb + 2, N_ROWS), bool)
         occ[bins + 1, rows] = True
-        occ3 = occ[:-2] | occ[1:-1] | occ[2:]              # tolerance of +-1 bin (+-0.1 m)
-        count = occ3.sum(1)                                # distinct rows per bin
-        score = (occ3 * W_ROW).sum(1)                      # same, weighted: near rows count more
+        occ3 = occ[:-2] | occ[1:-1] | occ[2:]
+        count = occ3.sum(1)
+        score = (occ3 * W_ROW).sum(1)
         score[count < VOTE_MIN_ROWS] = 0.0
 
-        b = int(np.argmax(score))
-        if score[b] <= 0:
+        b_idx = int(np.argmax(score))
+        if score[b_idx] <= 0:
             break
-        u_c = u0 + (b + 0.5) * VOTE_BIN_M
+        u_c = u0 + (b_idx + 0.5) * VOTE_BIN_M
         near = np.abs(u - u_c) <= VOTE_BAND_M
         sel = rem_pts[near]
         a, c = float(a_ref), float(np.median(sel[:, 0] - a_ref * sel[:, 1]))
-        tight = sel[np.abs(sel[:, 0] - (a * sel[:, 1] + c)) <= VOTE_REFINE_BAND_M]
-        if len(tight) >= MIN_INLIERS and np.ptp(tight[:, 1]) >= VOTE_REFINE_SPAN_M:
+        tight = sel[np.abs(sel[:, 0] - (a * sel[:, 1] + c)) <= INLINER_TRESHOLD_M]
+        fitted = False
+        if len(tight) >= MIN_INLIERS and np.ptp(tight[:, 1]) >= MIN_SEPARATION_M:
             a_fit, c_fit = np.polyfit(tight[:, 1], tight[:, 0], 1)
-            if abs(a_fit - a_ref) <= VOTE_REFINE_TOL:
+            if abs(a_fit - a_ref) <= SLOPE_TOL:
                 a, c = float(a_fit), float(c_fit)
+                fitted = True
         elif len(tight) > 0:
-            # Short segment: widen into a narrow cone around tight's centroid to connect disjoint dashes along a gentle curve
             zc, xc = float(np.mean(tight[:, 1])), float(np.mean(tight[:, 0]))
-            cone = np.abs(rem_pts[:, 0] - (a_ref * (rem_pts[:, 1] - zc) + xc)) <= INLINER_TRESHOLD_M + VOTE_REFINE_TOL * np.abs(rem_pts[:, 1] - zc)
+            cone = np.abs(rem_pts[:, 0] - (a_ref * (rem_pts[:, 1] - zc) + xc)) <= INLINER_TRESHOLD_M + SLOPE_TOL * np.abs(rem_pts[:, 1] - zc)
             r = ransac(rem_pts[cone], slope_ref=a_ref)
             if r is not None:
                 row_weight = lambda aa, cc: W_ROW[np.unique(rows[line_distance(rem_pts, aa, cc) <= INLINER_TRESHOLD_M])].sum()
                 if row_weight(r["a"], r["b"]) > 1.2 * row_weight(a, c):
                     a, c = r["a"], r["b"]
-        d = line_distance(pts, a, c)
-        inl = d <= INLINER_TRESHOLD_M
-        if not inl.any():
+                    fitted = True
+        if not fitted and a_paint is not None and len(tight) > 0:
+            a, c = a_paint, float(np.median(tight[:, 0] - a_paint * tight[:, 1]))
+
+        cand = score_candidate(pts, rows_all, a, c)
+        if cand is None:
             remaining[np.flatnonzero(remaining)[near]] = False
             continue
-        rows_in = np.unique(rows_all[inl])
-        rows_wide = np.unique(rows_all[(d <= VOTE_WIDE_M) & (rows_all >= rows_in.min()) & (rows_all <= rows_in.max())])   # only along the same z-span
-        straight = len(rows_in) / max(len(rows_wide), 1)   # ~1 for a straight line, <1 for a sinuous crack
-        cands.append(dict(a=a, b=c, inliers=inl, n_iter=0, w_inl=float(W_ROW[rows_in].sum()) * straight ** 2))
-        remaining &= d > VOTE_NMS_M
+        if fitted and a_paint is None and cand["w_inl"] >= W_SUPPORT_CAP:
+            a_paint = a
+        cands.append(cand)
+        remaining &= line_distance(pts, a, c) > VOTE_NMS_M
     return cands
 
 
-def obstacle_penalty(l, r, obs_boxes):
-    """Penalizza coppie di bordi che attraversano fisicamente un ostacolo o inglobano veicoli laterali/parcheggiati."""
-    if not obs_boxes:
-        return 0.0
-    pen = 0.0
-    for box in obs_boxes:
-        zs = np.array([box["z_min"], 0.5 * (box["z_min"] + box["z_max"]), box["z_max"]])
-        xl = l["a"] * zs + l["b"]
-        xr = r["a"] * zs + r["b"]
-        x_obs_c = 0.5 * (box["x_min"] + box["x_max"])
-
-        # 1) Un bordo della corsia attraversa fisicamente l'impronta del veicolo
-        slices_l = np.any((box["x_min"] < xl) & (xl < box["x_max"]))
-        slices_r = np.any((box["x_min"] < xr) & (xr < box["x_max"]))
-        if slices_l or slices_r:
-            pen += W_OBS_SLICE
-        # 2) Veicolo laterale/parcheggiato interamente inglobato dentro una corsia troppo larga
-        elif np.all((xl <= x_obs_c) & (x_obs_c <= xr)) and abs(x_obs_c) >= OBS_CENTER_TOL_M:
-            pen += W_OBS_PARKED
-    return pen
-
-
-def pair_score(l, r, gl=None, gr=None, reject=GUIDE_REJECT_M, obs_boxes=()):
-    xl, xr = x_at(l), x_at(r)
-    larg = xr - xl                                     # width: same at any z for ~parallel lines
-    guided = gl is not None and gr is not None
-    if larg <= LANE_W_MIN or (larg >= LANE_W_MAX and not guided):
-        return -np.inf
-    if abs(l["a"] - r["a"]) > SLOPE_DELTA_MAX:
-        return -np.inf
-    cl, cr = x_car(l), x_car(r)
-    if not car_inside(l, r):
-        return -np.inf
-
-    # Se la maschera ego copre tutta la carreggiata (> 4.2 m), consenti di dividerla
-    # solo se la striscia interna ha supporto molto forte e sta ben dentro i bordi
-    wide_guide = guided and (x_at(gr) - x_at(gl) > LANE_W_MAX)
-    split_l = wide_guide and l["w_inl"] >= 130.0 and (x_at(gl) + 1.2 < xl < x_at(gr) - 1.2)
-    split_r = wide_guide and r["w_inl"] >= 130.0 and (x_at(gl) + 1.2 < xr < x_at(gr) - 1.2)
-    check_gl = gl is not None and not split_l
-    check_gr = gr is not None and not split_r
-
-    if check_gl and abs(xl - x_at(gl)) > reject:
-        return -np.inf
-    if check_gr and abs(xr - x_at(gr)) > reject:
-        return -np.inf
-    support = min(l.get("w_inl", 0.0), W_SUPPORT_CAP) + min(r.get("w_inl", 0.0), W_SUPPORT_CAP)
-    penalty = W_CENTER * abs(0.5 * (cl + cr))
-    if not guided or split_l or split_r:
-        penalty += W_WIDTH * abs(larg - LANE_WIDTH_M)
-    if check_gl:
-        penalty += W_GUIDE * abs(xl - x_at(gl))
-    if check_gr:
-        penalty += W_GUIDE * abs(xr - x_at(gr))
-    # Penalize pairs where one side is estimated and the real side is > 2 m from the nearest guide border
-    refs = [g for g in (gl, gr) if g is not None]
-    if refs and (l.get("stimata") or r.get("stimata")):
-        real_x = xr if l.get("stimata") else xl
-        if min(abs(real_x - x_at(g)) for g in refs) > 2.0:
-            penalty += W_ASYM_GUIDE
-    penalty += obstacle_penalty(l, r, obs_boxes)
-    return support - penalty
-
-
-def best_pair(cands, gl=None, gr=None, reject=GUIDE_REJECT_M, obs_boxes=()):
-    best, best_s = None, -np.inf
-    for l in cands:
-        for r in cands:
-            if l is r or x_at(l) >= x_at(r):
-                continue
-            s = pair_score(l, r, gl, gr, reject, obs_boxes=obs_boxes)
-            if s > best_s:
-                best, best_s = (l, r), s
-    return best
-
-
-def pick_anchor(cands, gl, gr, road_gl=None, road_gr=None):
-    """Candidate used when no valid pair exists: closest to ego guide border (tol 0.6m),
-    else closest to road guide border (tol 1.5m) or inside road borders, else nearest to the car."""
-    refs = [g for g in (gl, gr) if g is not None]
-    if refs:
-        scored = [(min(abs(x_at(c) - x_at(g)) for g in refs), c) for c in cands]
-        scored = [t for t in scored if t[0] < GUIDE_TOL_M]
-        if scored:
-            return min(scored, key=lambda t: t[0])[1]
-    road_refs = [g for g in (road_gl, road_gr) if g is not None]
-    if road_refs:
-        # On multi-lane roads, ignore road borders far from the car (e.g. opposite lane edge)
-        if road_gl is not None and road_gr is not None and (x_at(road_gr) - x_at(road_gl)) > LANE_W_MAX:
-            road_refs = [min(road_refs, key=lambda g: abs(x_at(g)))]
-        near_cands = [c for c in cands if abs(x_at(c)) <= MAX_CAND_DIST_FROM_CAR] or cands
-        scored = [(min(abs(x_at(c) - x_at(g)) for g in road_refs), c) for c in near_cands]
-        scored = [t for t in scored if t[0] < ROAD_GUIDE_TOL_M]
-        if scored:
-            return min(scored, key=lambda t: t[0])[1]
-    strong = [c for c in cands if c["w_inl"] >= 0.25 * max(d["w_inl"] for d in cands)]   # ignore weak cracks
-    if road_gl is not None or road_gr is not None:
-        inside = [
-            c for c in strong
-            if (road_gl is None or x_at(c) >= x_at(road_gl))
-            and (road_gr is None or x_at(c) <= x_at(road_gr))
-            and abs(x_at(c)) <= MAX_CAND_DIST_FROM_CAR
-        ]
-        if inside:
-            return min(inside, key=lambda c: abs(x_at(c)))
-    return min(strong, key=lambda c: abs(x_at(c)))                                       # nearest to the car
-
-
-def missing_side(line, width=LANE_WIDTH_M, flip=False, is_right=None):
-    """Lato mancante a distanza `width`. Di default sul lato verso l'auto; flip=True -> sul lato opposto."""
-    est = dict(a=line["a"], b=None, inliers=None, n_iter=0, stimata=True)
-    if is_right is None:
-        is_right = x_at(line) > 0
-    if is_right != flip:
-        est["b"] = line["b"] - width
-        return est, line
-    est["b"] = line["b"] + width
-    return line, est
-
-
-def mask_border_line(mask, side, px_per_m=PX_PER_M, x_range=X_RANGE, z_range=Z_RANGE, obs_body=None):
-    """Fit x = a*z + b on the left/right border of a binary BEV mask (one point per row).
-    max_slope is wide (1.0): the road direction is not known yet and the road can be diagonal in the BEV.
-    Rows where the mask border touches `obs_body` are skipped so parked cars do not bend the border."""
-    h, w = mask.shape
-    pts = []
-    for r in range(MARGIN_PX, h - MARGIN_PX):
-        cols = np.flatnonzero(mask[r])
-        if len(cols) == 0:
-            continue
-        c = cols[0] if side == "left" else cols[-1]
-        if c <= MASK_EDGE_MARGIN_PX or c >= w - 1 - MASK_EDGE_MARGIN_PX:
-            continue
-        if obs_body is not None:
-            c_lo = max(0, c - OBS_BORDER_TOL_PX)
-            c_hi = min(w, c + OBS_BORDER_TOL_PX + 1)
-            if obs_body[r, c_lo:c_hi].any():
-                continue
-        pts.append((x_range[0] + c / px_per_m, z_range[1] - r / px_per_m))
-    if len(pts) < MASK_MIN_ROWS:
-        return None
-    return ransac(np.array(pts), min_inliers=MASK_MIN_ROWS, max_slope=1.0)
-
-
-def guide_too_wide(guide):
-    """True se la guida e' una maschera ego (source='lane') piu' larga di EGO_GUIDE_MAX_W_M (larghezza mediana per riga).
-    Una maschera cosi' larga copre l'intera carreggiata (o sborda sul marciapiede): non e' una corsia, e i suoi bordi
-    e la sua direzione porterebbero il fitting fuori strada."""
-    if guide is None or guide.get("mask") is None or guide.get("source") != "lane":
-        return False
-    widths = (guide["mask"] > 0).sum(1) / PX_PER_M
-    widths = widths[widths > 0]
-    return len(widths) > 0 and float(np.median(widths)) > EGO_GUIDE_MAX_W_M
-
-
-def guide_borders(guide):
-    """(left, right) border lines of the guide mask. Only if the guide is the ego-lane mask, else (None, None)."""
-    if guide is None or guide.get("mask") is None or guide.get("source") != "lane":
-        return None, None
-    obs_body = guide.get("obs_body")
-    gl = mask_border_line(guide["mask"], "left", obs_body=obs_body)
-    gr = mask_border_line(guide["mask"], "right", obs_body=obs_body)
-    if gl is not None and gr is not None and x_at(gr) - x_at(gl) <= LANE_W_MIN:
-        return None, None
-    return gl, gr
-
-
-def road_direction(guide):
-    """Slope (x = a*z + b) of the guide mask, from its borders (road or ego-lane). None if not reliable.
-    The mask is only used for the DIRECTION, not for the position: its borders can be off by ~0.5 m."""
-    if guide is None or guide.get("mask") is None:
-        return None
-    obs_body = guide.get("obs_body")
-    ls = [mask_border_line(guide["mask"], s, obs_body=obs_body) for s in ("left", "right")]
-    ls = [l for l in ls if l is not None]
-    if not ls:
-        return None
-    if len(ls) == 2 and abs(ls[0]["a"] - ls[1]["a"]) > DIR_AGREE:
-        if guide.get("source") == "road":
-            return None
-        ls = [max(ls, key=lambda l: l["inliers"].sum())]
-    w = [l["inliers"].sum() for l in ls]
-    return float(np.average([l["a"] for l in ls], weights=w))
-
-
-def missing_side_from_guide(line, guide, is_right=None):
-    """Other lane border taken from the mask edge. Returns (left, right) or None."""
-    if guide is None or guide.get("mask") is None:
-        return None
-    known_is_right = (x_at(line) > 0) if is_right is None else is_right
-    obs_body = guide.get("obs_body")
-    edge = mask_border_line(guide["mask"], "left" if known_is_right else "right", obs_body=obs_body)
-    if edge is None:
-        return None
-    width = x_at(line) - x_at(edge) if known_is_right else x_at(edge) - x_at(line)
-    if not (LANE_W_MIN < width < LANE_W_MAX) or abs(edge["a"] - line["a"]) > SLOPE_DELTA_MAX:
-        return None
-    est = dict(a=edge["a"], b=edge["b"], inliers=None, n_iter=0, stimata=True, source=guide["source"])
-    return (est, line) if known_is_right else (line, est)
-
-
-# ---------------- frazione di corsia sulla strada + alternative ----------------
-def _straight(x):
-    return dict(c=0.0, a=x["a"], b=x["b"], zr=Z_RANGE)
-
-
-def _borrow_shape(ref, other):
-    """Boundary `other` (estimated or too short to give a curvature) rebuilt as a copy of the curved boundary `ref`,
-    shifted laterally so that it keeps its own position at Z_REF. The two borders of a lane share the curvature."""
-    d = x_at(other) - (ref["c"] * Z_REF ** 2 + ref["a"] * Z_REF + ref["b"])
-    return dict(c=ref["c"], a=ref["a"], b=ref["b"] + d, zr=ref["zr"])
-
-
-def curved_pair(l, r, pts):
-    """Fit parabolico dei due bordi (logica diretta presa dal secondo file, con regola di curvatura condivisa)."""
-    raw = (l, r)
-    curved = [fit_boundary_poly(x, pts) for x in raw]
-    for i in (0, 1):
-        if raw[i].get("stimata") and not raw[1 - i].get("stimata"):
-            other = curved[1 - i]
-            curved[i] = dict(
-                c=other["c"],
-                a=other["a"] + (raw[i]["a"] - raw[1 - i]["a"]),
-                b=other["b"] + (raw[i]["b"] - raw[1 - i]["b"]),
-                zr=other["zr"],
-            )
-    if abs(curved[0]["c"] - curved[1]["c"]) > CURV_AGREE:     # curvature must be shared by both borders
-        curved = [dict(c=0.0, a=x["a"], b=x["b"], zr=Z_RANGE) for x in raw]
-    return curved
-
-
-def boundary_x(line, z=_Z_ROW):
-    """x del bordo per ogni riga BEV (stessa formula di line_on_image: parabola nel supporto, tangente fuori)."""
-    zc = np.clip(z, *line["zr"])
-    c = line["c"]
-    return c * zc ** 2 + line["a"] * zc + line["b"] + (2 * c * zc + line["a"]) * (z - zc)
-
-
-def lane_bev_mask(curved, shape):
-    """Poligono corsia nel BEV (bool), una riga alla volta tra bordo sinistro e destro."""
-    w = shape[1]
-    xl, xr = (boundary_x(l) for l in curved)
-    cl, cr = (xl - X_RANGE[0]) * PX_PER_M, (xr - X_RANGE[0]) * PX_PER_M
-    cols = np.arange(w)[None, :] + 0.5
-    return (cols >= cl[:, None]) & (cols <= cr[:, None])
-
-
-def lane_road_frac(l, r, pts, road, valid):
-    """Frazione del poligono corsia (nella parte visibile del BEV) che sta sulla road_mask."""
-    lane = lane_bev_mask(curved_pair(l, r, pts), road.shape) & valid
-    area = int(lane.sum())
-    if area == 0:
-        return 0.0
-    return float((lane & (road > 0)).sum() / area)
-
-
-def lane_from_road(road, width=LANE_WIDTH_M, obs_body=None, full_road=True):
-    gl = mask_border_line(road, "left", obs_body=obs_body)
-    gr = mask_border_line(road, "right", obs_body=obs_body)
-    mk = lambda l: dict(a=l["a"], b=l["b"], inliers=None, n_iter=0, stimata=True, source="road")
-    if gl is not None and gr is not None:
-        road_w = x_at(gr) - x_at(gl)
-        if full_road or road_w <= LANE_W_MAX:
-            return mk(gl), mk(gr)
-        # Strada più larga di una corsia con marcature interne: scegliere il bordo più vicino all'auto (x=0)
-        if abs(x_at(gl)) < abs(x_at(gr)):
-            # Bordo sinistro più vicino → usa quello come riferimento
-            left = mk(gl)
-            right = mk(gl)
-            right["b"] = gl["b"] + width
-            return left, right
-        else:
-            # Bordo destro più vicino → usa quello come riferimento
-            left = mk(gr)
-            left["b"] = gr["b"] - width
-            return left, mk(gr)
-    if gr is not None:
-        right = mk(gr)
-        left = mk(gr)
-        left["b"] = gr["b"] - width
-        return left, right
-    if gl is not None:
-        left = mk(gl)
-        right = mk(gl)
-        right["b"] = gl["b"] + width
-        return left, right
-    return None
-
-
-def road_alternatives(cands, pair, gl, gr, road, obs_body=None, obs_boxes=(), no_marks=True, pts=None, valid=None, a_ref=None):
-    """Alternative alla scelta originale, nell'ordine: (1) altre coppie valide, (2) una candidata con il lato
-    mancante da bordo maschera / default / lato opposto, (3) corsia dalla sola road_mask.
-    Ogni elemento: (nome, sinistra, destra, stimata, sel)."""
-    alts = []
-
-    # 1) altre coppie valide (con o senza la guida), dalla migliore
-    pairs = []
-    for i, l in enumerate(cands):
-        for j, r in enumerate(cands):
-            if i == j or x_at(l) >= x_at(r):
-                continue
-            if pair is not None and l is pair[0] and r is pair[1]:
-                continue
-            s = max(
-                pair_score(l, r, gl, gr, obs_boxes=obs_boxes),
-                pair_score(l, r, obs_boxes=obs_boxes),
-            )
-            if np.isfinite(s):
-                pairs.append((s, i, j))
-    for s, i, j in sorted(pairs, reverse=True):
-        alts.append(("pair", cands[i], cands[j], False, dict(left=i, right=j)))
-
-    # 2) candidata singola, lato mancante in tre modi
-    road_guide = dict(mask=road, source="road", obs_body=obs_body)
-    deferred_defaults = []
-    for i in sorted(range(len(cands)), key=lambda k: -cands[k]["w_inl"]):
-        c = cands[i]
-        is_right = _is_right_side(c, gl, gr, a_ref)
-        side = "right" if is_right else "left"
-        sel = dict(left=None, right=None)
-        sel[side] = i
-        for name, res in (("single+mask", missing_side_from_guide(c, road_guide, is_right=is_right)),
-                          ("single+default", missing_side(c, is_right=is_right)),
-                          ("single+flip", missing_side(c, flip=True, is_right=is_right))):
-            if res is not None:
-                if (name == "single+default" and pts is not None and valid is not None
-                        and lane_road_frac(res[0], res[1], pts, road, valid) < ROAD_OK_FRAC):
-                    deferred_defaults.append((name, res[0], res[1], True, dict(sel)))
-                else:
-                    alts.append((name, res[0], res[1], True, dict(sel)))
-
-    # 3) solo road_mask (prima dei single+default con road_frac < ROAD_OK_FRAC)
-    res = lane_from_road(road, obs_body=obs_body, full_road=no_marks)
-    if res is not None:
-        alts.append(("road-only", res[0], res[1], True, dict(left=None, right=None)))
-    alts.extend(deferred_defaults)
-    return alts
-
-
-def pick_alternative(alts, f0, pts, road, valid, obs_boxes=()):
-    """Prima alternativa (in ordine) con frac >= ROAD_GOOD_FRAC e guadagno >= ROAD_GAIN_GOOD.
-    Se non c'e': la migliore in assoluto, solo se il guadagno e' >= ROAD_GAIN_ANY. Altrimenti None.
-    Penalizza leggermente le alternative che attraversano o inglobano veicoli laterali."""
-    scored = []
-    for a in alts:
-        f = lane_road_frac(a[1], a[2], pts, road, valid)
-        obs_pen = obstacle_penalty(a[1], a[2], obs_boxes)
-        f_eff = f - 0.25 * (obs_pen / W_OBS_SLICE)
-        scored.append((f, f_eff, a))
-
-    for f, f_eff, a in scored:
-        if f >= ROAD_GOOD_FRAC and f_eff - f0 >= ROAD_GAIN_GOOD:
-            return a, f
-    if scored:
-        f, f_eff, a = max(scored, key=lambda t: t[1])     # a parita' vince la prima in ordine
-        if f_eff - f0 >= ROAD_GAIN_ANY:
-            return a, f
-    return None
-
-
-def _anchor_pair_plausible(sx, dx, gl, gr, road_gl, road_gr):
-    """Sanity check: lane center of an anchor + estimated side must stay within a reasonable band
-    around the ego guide center (or inside the road borders when only road mask is available)."""
-    lane_mid = 0.5 * (x_at(sx) + x_at(dx))
-    if gl is not None and gr is not None:
-        g_mid = 0.5 * (x_at(gl) + x_at(gr))
-        g_w = x_at(gr) - x_at(gl)
-        return abs(lane_mid - g_mid) <= max(1.5, 0.35 * g_w)
-    if road_gl is not None and road_gr is not None:
-        return x_at(road_gl) <= lane_mid <= x_at(road_gr)
-    return True
-
-
-def _index(cands, c):
-    return next((i for i, x in enumerate(cands) if x is c), None)   # identity: dicts hold numpy arrays
-
-
-# ---------------- fit parabolico (preso dal secondo file) ----------------
-def support_points(line, pts):
-    """Return the (x, z) points supporting a boundary, or None if they are not reliable (estimated line)."""
-    if line.get("stimata"):
-        return None
-    if line.get("inliers") is not None:
-        return pts[line["inliers"]]
-    return None
-
-
+# ---------------- fit parabolico (linee di vernice e bordi maschera curvi) ----------------
 def grow_support(p0, pts):
-    """Support of a boundary that follows the CURVE instead of the straight line.
-    The straight inliers (band 0.06 m) only cover the tangent segment of a curved line. Starting from them, the model
-    (a line first, a parabola as soon as the support is long enough) is refitted and the support is re-collected in a
-    band of CURVE_BAND_M around the model, widening the z window a little each time. Straight lines stay as they are
-    (the parabola is then rejected by the RSS test in fit_boundary_poly)."""
+    """Grow support along a curve starting from straight RANSAC inliers."""
     depth = Z_RANGE[1] - Z_RANGE[0]
     zlo, zhi = float(p0[:, 1].min()), float(p0[:, 1].max())
     a, b = np.polyfit(p0[:, 1], p0[:, 0], 1)
     coef = np.array([0.0, a, b])
     p = p0
-    for _ in range(CURVE_GROW_ITER):
-        zlo, zhi = max(Z_RANGE[0], zlo - CURVE_GROW_STEP_M), min(Z_RANGE[1], zhi + CURVE_GROW_STEP_M)
-        near = (pts[:, 1] >= zlo) & (pts[:, 1] <= zhi) & (np.abs(pts[:, 0] - np.polyval(coef, pts[:, 1])) <= CURVE_BAND_M)
+    for _ in range(4):
+        zlo, zhi = max(Z_RANGE[0], zlo - 2.0), min(Z_RANGE[1], zhi + 2.0)
+        near = (pts[:, 1] >= zlo) & (pts[:, 1] <= zhi) & (np.abs(pts[:, 0] - np.polyval(coef, pts[:, 1])) <= VOTE_BAND_M)
         q = pts[near]
-        if len(q) < MIN_POLY_POINTS:
+        if len(q) < MIN_INLIERS:
             break
         if np.ptp(q[:, 1]) >= MIN_POLY_SPAN_FRAC * depth:
             new = np.polyfit(q[:, 1], q[:, 0], 2)
         else:
             new = np.array([0.0, *np.polyfit(q[:, 1], q[:, 0], 1)])
-        if abs(2 * new[0]) > MAX_CURVATURE:              # implausible curvature: stop growing, keep the last good support
+        if abs(2 * new[0]) > MAX_CURVATURE:
             break
         converged = len(q) == len(p) and np.allclose(new, coef, atol=1e-4)
         p, coef = q, new
@@ -706,32 +252,504 @@ def grow_support(p0, pts):
     return p
 
 
-def fit_boundary_poly(line, pts):
-    """Quadratic x = c*z^2 + a*z + b of one boundary. 'kind' tells why the result is what it is:
-      curved   -> parabola accepted
-      straight -> enough support, but the data do not justify a curvature (or it is implausible)
-      weak     -> estimated border / not enough support: no information about the curvature"""
+def fit_boundary_poly(line, pts, allow_weak=False):
+    """Quadratic x = c*z^2 + a*z + b for a detected line or a curved mask border."""
     straight = dict(c=0.0, a=line["a"], b=line["b"], zr=Z_RANGE, kind="weak")
-    p0 = support_points(line, pts)
-    if p0 is None or len(p0) < MIN_POLY_POINTS:
+    is_mask = False
+    if line.get("inliers") is not None:
+        p0, pool = pts[line["inliers"]], pts
+    elif line.get("mask_pts") is not None and line.get("mask_inliers") is not None:
+        p0, pool = line["mask_pts"][line["mask_inliers"]], line["mask_pts"]
+        is_mask = True
+    else:
         return straight
-    p = grow_support(p0, pts)
-    if len(p) < MIN_POLY_POINTS or np.ptp(p[:, 1]) < MIN_POLY_SPAN_FRAC * (Z_RANGE[1] - Z_RANGE[0]):
+    if len(p0) < MIN_INLIERS:
+        return straight
+    p = grow_support(p0, pool)
+    if len(p) < MIN_INLIERS or np.ptp(p[:, 1]) < MIN_POLY_SPAN_FRAC * (Z_RANGE[1] - Z_RANGE[0]):
         return straight
     straight["kind"] = "straight"
     z, x = p[:, 1], p[:, 0]
     c, a, b = np.polyfit(z, x, 2)
     if abs(2 * c) > MAX_CURVATURE:
         return straight
-    # the parabola must explain the points much better than a line, otherwise it is noise
     rss_lin = np.sum((x - np.polyval(np.polyfit(z, x, 1), z)) ** 2)
     rss_quad = np.sum((x - np.polyval([c, a, b], z)) ** 2)
-    if rss_quad > 0.7 * rss_lin:
+    weak_straight = (not is_mask) and line.get("w_inl", 0.0) < W_GUIDE
+    if weak_straight and not allow_weak:
         return straight
-    return dict(c=float(c), a=float(a), b=float(b), zr=(float(z.min()), float(z.max())), kind="curved", n=int(len(p)))
+    if is_mask or weak_straight:
+        if abs(c) < CURV_AGREE or rss_quad > 0.25 * rss_lin:
+            if is_mask and len(pool) >= MASK_MIN_ROWS:
+                za, xa = pool[:, 1], pool[:, 0]
+                ca, aa, ba = np.polyfit(za, xa, 2)
+                if CURV_AGREE <= abs(ca) <= 0.5 * MAX_CURVATURE:
+                    rl_a = np.sum((xa - np.polyval(np.polyfit(za, xa, 1), za)) ** 2)
+                    rq_a = np.sum((xa - np.polyval([ca, aa, ba], za)) ** 2)
+                    if rq_a <= 0.20 * rl_a and float(np.max(np.abs(xa - np.polyval([ca, aa, ba], za)))) <= 2.0 * VOTE_BAND_M:
+                        return dict(c=float(ca), a=float(aa), b=float(ba), zr=(float(za.min()), float(za.max())),
+                                    kind="curved", n=int(len(pool)), rq_rl=float(rq_a / max(rl_a, 1e-9)))
+            return straight
+    elif rss_quad > 0.40 * rss_lin:
+        return straight
+    return dict(c=float(c), a=float(a), b=float(b), zr=(float(z.min()), float(z.max())),
+                kind="curved", n=int(len(p)), rq_rl=float(rss_quad / max(rss_lin, 1e-9)))
 
 
-# ---------------- centreline (che parte dalla camera), curvature, lookahead ----------------
+def upgrade_curved_cands(cands, pts):
+    """Calcola il supporto curvo lungo la parabola per candidati chiaramente curvi (|c|>=CURV_AGREE, rq/rl<=0.25)."""
+    if not cands or len(pts) == 0:
+        return
+    rows_all = np.clip(np.round((Z_RANGE[1] - pts[:, 1]) * PX_PER_M).astype(int), 0, N_ROWS - 1)
+    for c in cands:
+        p = fit_boundary_poly(c, pts, allow_weak=True)
+        if p["kind"] != "curved" or abs(p["c"]) < CURV_AGREE or p.get("rq_rl", 1.0) > 0.25:
+            continue
+        x_hat = boundary_x(p, pts[:, 1])
+        d = np.abs(pts[:, 0] - x_hat)
+        inl = (d <= INLINER_TRESHOLD_M) & (pts[:, 1] >= p["zr"][0]) & (pts[:, 1] <= p["zr"][1])
+        if int(inl.sum()) < MIN_INLIERS:
+            continue
+        rows_in = np.unique(rows_all[inl])
+        in_z = (rows_all >= rows_in.min()) & (rows_all <= rows_in.max())
+        n_wide = int(((d <= VOTE_NMS_M) & in_z).sum())
+        purity = int(inl.sum()) / max(n_wide, 1)
+        w_crv = float(W_ROW[rows_in].sum()) * purity ** 2
+        if max(w_crv, c["w_inl"]) < W_GUIDE:
+            continue
+        c["poly"] = p
+        if w_crv > c["w_inl"]:
+            c["w_inl"] = w_crv
+    # Propaga la parabola da un candidato fortemente curvo a linee parallele occluse vicino all'auto
+    curved_refs = [c for c in cands if c.get("poly") is not None and abs(c["poly"]["c"]) >= CURV_AGREE]
+    if not curved_refs:
+        return
+    for c in cands:
+        if c.get("poly") is not None or c["w_inl"] < W_GUIDE:
+            continue
+        inl_pts = pts[c["inliers"]]
+        if len(inl_pts) < MIN_INLIERS or float(inl_pts[:, 1].min()) <= Z_RANGE[0] + 3.0:
+            continue
+        zm = float(np.mean(inl_pts[:, 1]))
+        xm = c["a"] * zm + c["b"]
+        for ref in curved_refs:
+            if abs(c["a"] - ref["a"]) > SLOPE_TOL:
+                continue
+            rp = ref["poly"]
+            cand_p = dict(rp)
+            cand_p["b"] = rp["b"] + (xm - float(boundary_x(rp, np.array([zm]))[0]))
+            if float(np.mean(np.abs(inl_pts[:, 0] - boundary_x(cand_p, inl_pts[:, 1])))) <= INLINER_TRESHOLD_M:
+                c["poly"] = cand_p
+                d = np.abs(pts[:, 0] - boundary_x(cand_p, pts[:, 1]))
+                inl = (d <= INLINER_TRESHOLD_M) & (pts[:, 1] >= cand_p["zr"][0]) & (pts[:, 1] <= cand_p["zr"][1])
+                if int(inl.sum()) >= MIN_INLIERS:
+                    rows_in = np.unique(rows_all[inl])
+                    in_z = (rows_all >= rows_in.min()) & (rows_all <= rows_in.max())
+                    n_wide = int(((d <= VOTE_NMS_M) & in_z).sum())
+                    purity = int(inl.sum()) / max(n_wide, 1)
+                    c["w_inl"] = max(c["w_inl"], float(W_ROW[rows_in].sum()) * purity ** 2)
+                break
+
+
+def boundary_x(line, z=_Z_ROW):
+    """x del bordo per ogni z: parabola dentro il supporto, tangente lineare fuori."""
+    zc = np.clip(z, *line["zr"])
+    c = line["c"]
+    return c * zc ** 2 + line["a"] * zc + line["b"] + (2 * c * zc + line["a"]) * (z - zc)
+
+
+def curved_pair(l, r, pts):
+    """Fit parabolico dei due bordi con condivisione della curvatura."""
+    raw = (l, r)
+    curved = [x["poly"] if (x.get("poly") is not None and (x["poly"]["c"] != 0.0 or x.get("inliers") is None))
+              else fit_boundary_poly(x, pts) for x in raw]
+    has_pts = [x.get("inliers") is not None or x.get("mask_inliers") is not None or
+               (x.get("poly") is not None and x["poly"]["c"] != 0.0) for x in raw]
+    for i in (0, 1):
+        if not has_pts[i] and has_pts[1 - i]:
+            other = curved[1 - i]
+            curved[i] = dict(
+                c=other["c"],
+                a=other["a"] + (raw[i]["a"] - raw[1 - i]["a"]),
+                b=other["b"] + (raw[i]["b"] - raw[1 - i]["b"]),
+                zr=other["zr"],
+            )
+    for i in (0, 1):
+        j = 1 - i
+        strong_crv = raw[j].get("poly") is not None and (
+            raw[j].get("w_inl", 0.0) >= W_SUPPORT_CAP
+            or (raw[j].get("w_inl", 0.0) >= 0.5 * W_SUPPORT_CAP and curved[j].get("rq_rl", 1.0) <= 0.15)
+        )
+        if (curved[i]["c"] == 0.0 and curved[j]["c"] != 0.0
+                and raw[i].get("inliers") is None
+                and raw[j].get("inliers") is not None
+                and (abs(curved[j]["c"]) <= CURV_AGREE or strong_crv)):
+            other = curved[j]
+            z_n = Z_RANGE[0]
+            dx_n = (raw[i]["a"] * z_n + raw[i]["b"]) - float(boundary_x(other, np.array([z_n]))[0])
+            curved[i] = dict(c=other["c"], a=other["a"], b=other["b"] + dx_n, zr=other["zr"])
+    if abs(curved[0]["c"] - curved[1]["c"]) > CURV_AGREE:
+        curved = [dict(c=0.0, a=x["a"], b=x["b"], zr=Z_RANGE) for x in raw]
+    return curved
+
+
+# ---------------- bordi di maschera e selezione unificata della corsia ----------------
+def x_at(line, z=Z_REF):
+    return line["a"] * z + line["b"]
+
+
+def eval_x(line, z, use_poly=True):
+    """x(z) usando la parabola gia' fittata (per bordi maschera curvi) oppure la retta."""
+    poly = line.get("poly") if use_poly else None
+    if poly is not None and poly["c"] != 0.0:
+        return float(boundary_x(poly, np.array([z]))[0])
+    return float(line["a"] * z + line["b"])
+
+
+def is_lead_box(box, slope=0.0):
+    """True se l'ostacolo e' un veicolo davanti nella nostra corsia (non parcheggiato di lato)."""
+    dx = slope * box["z_min"]
+    x_lo, x_hi = box["x_min"] - dx, box["x_max"] - dx
+    return abs(0.5 * (x_lo + x_hi)) < HALF_CAR_M or (x_lo < 0.5 * HALF_CAR_M and x_hi > -0.5 * HALF_CAR_M)
+
+
+def clip_side_obstacles(mask, obs_body, obs_boxes, slope=0.0):
+    """Ritaglia i veicoli parcheggiati lateralmente dalla maschera BEV cosi' il bordo corsia li costeggia."""
+    if mask is None or not mask.any() or not obs_boxes:
+        return mask, obs_body
+    m = mask.copy()
+    ob = obs_body.copy() if obs_body is not None else None
+    h, w = m.shape
+    for box in obs_boxes:
+        if is_lead_box(box, slope):
+            continue
+        r0 = max(0, int(round((Z_RANGE[1] - box["z_max"]) * PX_PER_M)))
+        r1 = min(h, int(round((Z_RANGE[1] - box["z_min"]) * PX_PER_M)))
+        if r1 <= r0:
+            continue
+        if box["x_min"] > 0.0:
+            if slope > 0.0:
+                for r in range(r0, r1):
+                    z_r = Z_RANGE[1] - r / PX_PER_M
+                    c = int(round((box["x_min"] + slope * max(0.0, z_r - box["z_min"]) - X_RANGE[0]) * PX_PER_M))
+                    if 0 < c < w:
+                        m[r, c:] = 0
+                        if ob is not None:
+                            ob[r, max(0, c - OBS_BORDER_TOL_PX - 1):min(w, c + OBS_BORDER_TOL_PX + 1)] = 0
+            else:
+                c = int(round((box["x_min"] - X_RANGE[0]) * PX_PER_M))
+                if 0 < c < w:
+                    m[r0:r1, c:] = 0
+                    if ob is not None:
+                        ob[r0:r1, max(0, c - OBS_BORDER_TOL_PX - 1):min(w, c + OBS_BORDER_TOL_PX + 1)] = 0
+        elif box["x_max"] < 0.0:
+            if slope < 0.0:
+                for r in range(r0, r1):
+                    z_r = Z_RANGE[1] - r / PX_PER_M
+                    c = int(round((box["x_max"] + slope * max(0.0, z_r - box["z_min"]) - X_RANGE[0]) * PX_PER_M))
+                    if 0 < c < w:
+                        m[r, :c] = 0
+                        if ob is not None:
+                            ob[r, max(0, c - OBS_BORDER_TOL_PX - 1):min(w, c + OBS_BORDER_TOL_PX + 1)] = 0
+            else:
+                c = int(round((box["x_max"] - X_RANGE[0]) * PX_PER_M))
+                if 0 < c < w:
+                    m[r0:r1, :c] = 0
+                    if ob is not None:
+                        ob[r0:r1, max(0, c - OBS_BORDER_TOL_PX - 1):min(w, c + OBS_BORDER_TOL_PX + 1)] = 0
+    return m, ob
+
+
+def mask_border_line(mask, side, obs_body=None, source="road", max_slope=MAX_SLOPE):
+    """Fit x = a*z + b (piu' parabola se curvo) sul bordo sinistro/destro di una maschera BEV."""
+    if mask is None or not mask.any():
+        return None
+    h, w = mask.shape
+    pts = []
+    for r in range(MARGIN_PX, h - MARGIN_PX):
+        cols = np.flatnonzero(mask[r])
+        if len(cols) == 0:
+            continue
+        c = cols[0] if side == "left" else cols[-1]
+        if c <= MARGIN_PX or c >= w - 1 - MARGIN_PX:
+            continue
+        if obs_body is not None and obs_body[r, max(0, c - OBS_BORDER_TOL_PX):min(w, c + OBS_BORDER_TOL_PX + 1)].any():
+            continue
+        pts.append((X_RANGE[0] + c / PX_PER_M, Z_RANGE[1] - r / PX_PER_M))
+    if len(pts) < MASK_MIN_ROWS:
+        return None
+    arr = np.array(pts)
+    res = ransac(arr, min_inliers=MASK_MIN_ROWS, max_slope=max_slope)
+    if res is None and source == "road":
+        res = ransac(arr, threshold=2.0 * INLINER_TRESHOLD_M, min_inliers=MASK_MIN_ROWS, max_slope=max_slope)
+    if res is None:
+        return None
+    res["stimata"] = True
+    res["source"] = source
+    res["mask_pts"] = arr
+    res["mask_inliers"] = res["inliers"]
+    res["inliers"] = None
+    res["poly"] = fit_boundary_poly(res, None)
+    if res["poly"]["c"] != 0.0 and int(res["mask_inliers"].sum()) < 0.60 * len(arr):
+        p = res["poly"]
+        zs = np.linspace(*p["zr"], 20)
+        a_f, b_f = np.polyfit(zs, boundary_x(p, zs), 1)
+        if abs(a_f) <= max_slope:
+            res["a"], res["b"] = float(a_f), float(b_f)
+    if source == "road" and res["poly"]["c"] == 0.0 and int(res["mask_inliers"].sum()) < 0.60 * len(arr):
+        res2 = ransac(arr, threshold=2.0 * INLINER_TRESHOLD_M, min_inliers=MASK_MIN_ROWS, max_slope=max_slope)
+        if res2 is not None and int(res2["inliers"].sum()) >= 0.75 * len(arr):
+            res2["stimata"] = True
+            res2["source"] = source
+            res2["mask_pts"] = arr
+            res2["mask_inliers"] = res2["inliers"]
+            res2["inliers"] = None
+            res2["poly"] = fit_boundary_poly(res2, None)
+            if res2["poly"]["c"] == 0.0:
+                res = res2
+    if abs(res["a"]) > MAX_SLOPE and res["poly"]["c"] == 0.0:
+        a_ols, b_ols = np.polyfit(arr[:, 1], arr[:, 0], 1)
+        if abs(a_ols) <= max_slope:
+            res["a"], res["b"] = float(a_ols), float(b_ols)
+            res["poly"] = dict(c=0.0, a=float(a_ols), b=float(b_ols), zr=Z_RANGE, kind="straight")
+    return res
+
+
+def mask_direction(ml, mr):
+    """Direzione di riferimento (pendenza dx/dz) dai bordi della maschera.
+    Se i due bordi divergono (es. incrocio laterale o auto parcheggiata), usa il bordo con piu' inlier."""
+    ls = [l for l in (ml, mr) if l is not None]
+    if not ls:
+        return None
+    if len(ls) == 2 and abs(ls[0]["a"] - ls[1]["a"]) > DIR_AGREE:
+        ls = [max(ls, key=lambda l: int(l["mask_inliers"].sum()))]
+    w = [int(l["mask_inliers"].sum()) for l in ls]
+    return float(np.average([l["a"] for l in ls], weights=w))
+
+
+def shift_line(line, dx, source="default", mask_sup=0.0):
+    """Copia parallela di `line` traslata lateralmente di `dx` metri (preservando la curva se da maschera)."""
+    out = dict(a=line["a"], b=line["b"] + dx, inliers=None, n_iter=0,
+               stimata=True, source=source, mask_sup=mask_sup)
+    if line.get("mask_pts") is not None:
+        mpts = line["mask_pts"].copy()
+        mpts[:, 0] += dx
+        out["mask_pts"] = mpts
+        out["mask_inliers"] = line["mask_inliers"]
+    if line.get("poly") is not None:
+        p = dict(line["poly"])
+        p["b"] = p["b"] + dx
+        out["poly"] = p
+    return out
+
+
+def mid_road_line(ml, mr, source="road"):
+    """Mezzeria virtuale della carreggiata a meta' tra bordo stradale sinistro e destro."""
+    if ml is None or mr is None:
+        return None
+    w = x_at(mr) - x_at(ml)
+    pl, pr = ml["poly"], mr["poly"]
+    both_curved = pl["c"] * pr["c"] > 0.0 and abs(pl["c"] - pr["c"]) <= CURV_AGREE
+    if w <= LANE_W_MAX or (abs(ml["a"] - mr["a"]) > DIR_AGREE and (not both_curved or ml["a"] - mr["a"] > DIR_AGREE)):
+        return None
+    if both_curved:
+        zr = (max(pl["zr"][0], pr["zr"][0]), min(pl["zr"][1], pr["zr"][1]))
+        cm, am, bm = 0.5 * (pl["c"] + pr["c"]), 0.5 * (pl["a"] + pr["a"]), 0.5 * (pl["b"] + pr["b"])
+        return dict(
+            a=0.5 * (ml["a"] + mr["a"]), b=0.5 * (ml["b"] + mr["b"]),
+            inliers=None, n_iter=0, stimata=True, source=source,
+            mask_pts=ml["mask_pts"], mask_inliers=None, mask_sup=W_GUIDE,
+            poly=dict(c=cm, a=am, b=bm, zr=zr, kind="curved"),
+        )
+    a_m, b_m = 0.5 * (ml["a"] + mr["a"]), 0.5 * (ml["b"] + mr["b"])
+    return dict(
+        a=a_m, b=b_m, inliers=None, n_iter=0, stimata=True, source=source,
+        mask_pts=ml["mask_pts"], mask_inliers=None, mask_sup=W_GUIDE,
+        poly=dict(c=0.0, a=a_m, b=b_m, zr=Z_RANGE, kind="straight"),
+    )
+
+
+def mask_lane_hypotheses(ml, mr, source, xr_anchor=None):
+    """Ipotesi di corsia ego dai bordi maschera.
+    Se la strada e' larga quanto una corsia usa (ml, mr); su strade a doppio senso non marcate ancora
+    il bordo esterno al cordolo reale (preferendo la meta' destra [mezzeria, cordolo dx]) e tiene il
+    clamp centrato sull'auto solo come ripiego."""
+    hyps = []
+    if ml is not None and mr is not None:
+        pl, pr = ml["poly"], mr["poly"]
+        orig_ml = ml
+        nl_p = len(ml["mask_pts"]) if ml.get("mask_pts") is not None else 0
+        nr_p = len(mr["mask_pts"]) if mr.get("mask_pts") is not None else 0
+        keep_l = pl["c"] != 0.0 and pr["c"] == 0.0 and nr_p < 0.60 * nl_p
+        keep_r = pr["c"] != 0.0 and pl["c"] == 0.0 and nl_p < 0.60 * nr_p
+        if mr["a"] - ml["a"] > DIR_AGREE and pl["c"] <= -CURV_AGREE and pr["c"] == 0.0:
+            xr_ref = min(eval_x(mr, Z_RANGE[0], False), xr_anchor) if (xr_anchor is not None and xr_anchor >= HALF_CAR_M) else eval_x(mr, Z_RANGE[0], False)
+            dx_c = xr_ref - eval_x(orig_ml, Z_RANGE[0], True)
+            r_c = shift_line(orig_ml, dx_c, source, W_GUIDE)
+            hyps.append((shift_line(r_c, -LANE_WIDTH_M, source, W_GUIDE), r_c, f"mask-right-curve:{source}"))
+        if not (pl["c"] * pr["c"] > 0.0 and abs(pl["c"] - pr["c"]) <= CURV_AGREE):
+            if pl["c"] != 0.0 and not keep_l:
+                ml = {**ml, "poly": dict(c=0.0, a=ml["a"], b=ml["b"], zr=Z_RANGE, kind="straight")}
+            if pr["c"] != 0.0 and not keep_r:
+                mr = {**mr, "poly": dict(c=0.0, a=mr["a"], b=mr["b"], zr=Z_RANGE, kind="straight")}
+        w = x_at(mr) - x_at(ml)
+        if LANE_W_MIN < w <= LANE_W_MAX:
+            if keep_r:
+                w_n = eval_x(mr, Z_RANGE[0], True) - eval_x(ml, Z_RANGE[0])
+                if w_n > LANE_W_MAX:
+                    w_use = float(np.clip(0.5 * w_n, LANE_W_MIN, LANE_W_MAX))
+                    hyps.append((shift_line(mr, -w_use, source, W_GUIDE), mr, f"mask-right-half:{source}"))
+                else:
+                    hyps.append((shift_line(mr, -min(w, LANE_WIDTH_M), source, W_GUIDE), mr, f"mask-right:{source}"))
+            elif keep_l:
+                w_n = eval_x(mr, Z_RANGE[0]) - eval_x(ml, Z_RANGE[0], True)
+                if w_n > LANE_W_MAX:
+                    w_use = float(np.clip(0.5 * w_n, LANE_W_MIN, LANE_W_MAX))
+                    hyps.append((ml, shift_line(ml, w_use, source, W_GUIDE), f"mask-left-half:{source}"))
+                else:
+                    hyps.append((ml, shift_line(ml, min(w, LANE_WIDTH_M), source, W_GUIDE), f"mask-left:{source}"))
+            elif abs(ml["a"] - mr["a"]) <= DIR_AGREE:
+                hyps.append((ml, mr, f"mask:{source}"))
+                if w > LANE_WIDTH_M + HALF_CAR_M:
+                    hyps.append((shift_line(mr, -LANE_WIDTH_M, source, 0.0), mr, f"mask-right-nom:{source}"))
+            elif ml["poly"]["c"] != 0.0 or mr["poly"]["c"] != 0.0:
+                ref = ml if abs(ml["poly"]["c"]) >= abs(mr["poly"]["c"]) else mr
+                if ref is ml:
+                    hyps.append((ml, shift_line(ml, w, source, W_GUIDE), f"mask:{source}"))
+                else:
+                    hyps.append((shift_line(mr, -w, source, W_GUIDE), mr, f"mask:{source}"))
+            elif source == "lane" and ml.get("mask_pts") is not None and mr.get("mask_pts") is not None:
+                lm = {round(float(z), 3): float(x) for x, z in ml["mask_pts"]}
+                rm = {round(float(z), 3): float(x) for x, z in mr["mask_pts"]}
+                zs_m = sorted(set(lm) & set(rm))
+                zc = np.array([z for z in zs_m if LANE_W_MIN <= rm[z] - lm[z] <= LANE_W_MAX])
+                if len(zc) >= MASK_MIN_ROWS and np.ptp(zc) >= MIN_POLY_SPAN_FRAC * (Z_RANGE[1] - Z_RANGE[0]):
+                    xc = np.array([0.5 * (lm[z] + rm[z]) for z in zc])
+                    cc, ac, bc = np.polyfit(zc, xc, 2)
+                    rl_c = float(np.sum((xc - np.polyval(np.polyfit(zc, xc, 1), zc)) ** 2))
+                    rq_c = float(np.sum((xc - np.polyval([cc, ac, bc], zc)) ** 2))
+                    if CURV_AGREE <= abs(cc) <= MAX_CURVATURE and rq_c <= 0.25 * rl_c:
+                        w_n = float(np.clip(np.median([rm[z] - lm[z] for z in zc[:max(1, len(zc) // 3)]]), LANE_WIDTH_M - HALF_CAR_M, LANE_W_MAX))
+                        a_c, b_c = np.polyfit(zc, xc, 1)
+                        ctr = dict(a=float(a_c), b=float(b_c), inliers=None, n_iter=0, stimata=True, source=source,
+                                   mask_sup=W_GUIDE, poly=dict(c=float(cc), a=float(ac), b=float(bc), zr=(float(zc[0]), float(zc[-1])), kind="curved"))
+                        hyps.append((shift_line(ctr, -0.5 * w_n, source, W_GUIDE), shift_line(ctr, 0.5 * w_n, source, W_GUIDE), f"mask-curve:{source}"))
+        elif w > LANE_W_MAX:
+            z_n = Z_RANGE[0]
+            xln, xrn = eval_x(ml, z_n), eval_x(mr, z_n)
+            w_half = float(np.clip(0.5 * w, LANE_W_MIN, LANE_W_MAX)) if 0.5 * w <= LANE_W_MAX else LANE_WIDTH_M
+            mid = mid_road_line(ml, mr, source)
+            flaring = False
+            if abs(ml["a"] - mr["a"]) <= DIR_AGREE:
+                refs, sides = [mr if abs(xrn) <= abs(xln) else ml], (mr, ml)
+            elif ml["poly"]["c"] == 0.0 and mr["poly"]["c"] == 0.0:
+                opp_div = ml["a"] < -SLOPE_TOL and mr["a"] > SLOPE_TOL
+                opp_conv = ml["a"] > SLOPE_TOL and mr["a"] < -SLOPE_TOL and abs(xln) > LANE_W_MAX and abs(xrn) > LANE_W_MAX
+                if opp_div or opp_conv:
+                    a_mid = 0.0 if opp_conv else float(np.clip(0.5 * (ml["a"] + mr["a"]), -SLOPE_TOL, SLOPE_TOL))
+                    ref = dict(a=a_mid, b=0.0, inliers=None, n_iter=0, stimata=True, source=source,
+                               poly=dict(c=0.0, a=a_mid, b=0.0, zr=Z_RANGE, kind="straight"))
+                    refs, sides, flaring = [ref], (), opp_div
+                else:
+                    ref = max((ml, mr), key=lambda l: int(l["mask_inliers"].sum()))
+                    refs, sides = [ref], (ref,)
+                    if mr["a"] - ml["a"] > DIR_AGREE and ref is ml:
+                        flaring = True
+            else:
+                refs, sides = [mr, ml], (mr, ml)
+
+            if mid is not None and LANE_W_MIN < 0.5 * w <= LANE_W_MAX:
+                pl_p, pr_p = ml["poly"], mr["poly"]
+                if pl_p["c"] * pr_p["c"] > 0.0 and abs(pl_p["c"] - pr_p["c"]) <= CURV_AGREE and abs(pr_p["c"]) > 1.3 * abs(pl_p["c"]):
+                    w_out = float(np.median(mr["mask_pts"][:, 0] - boundary_x(pl_p, mr["mask_pts"][:, 1])))
+                    w_out = float(np.clip(w_out, 2.0 * LANE_W_MIN, 2.0 * LANE_W_MAX))
+                    hyps.append((shift_line(ml, 0.5 * w_out, source, W_GUIDE), shift_line(ml, w_out, source, W_GUIDE), f"mask-right-half:{source}"))
+                elif keep_r:
+                    hyps.append((shift_line(mr, -w_half, source, W_GUIDE), mr, f"mask-right-half:{source}"))
+                elif keep_l:
+                    hyps.append((ml, shift_line(ml, w_half, source, W_GUIDE), f"mask-left-half:{source}"))
+                else:
+                    hyps.append((mid, mr, f"mask-right-half:{source}"))
+                hyps.append((ml, mid, f"mask-left-half:{source}"))
+            if mr in sides:
+                hyps.append((shift_line(mr, -w_half, source, 0.5 * W_GUIDE), mr, f"mask-right:{source}"))
+                if abs(w_half - LANE_WIDTH_M) > 0.15:
+                    hyps.append((shift_line(mr, -LANE_WIDTH_M, source, 0.5 * W_GUIDE), mr, f"mask-right-nom:{source}"))
+            if ml in sides:
+                hyps.append((ml, shift_line(ml, w_half, source, 0.5 * W_GUIDE), f"mask-left:{source}"))
+                if abs(w_half - LANE_WIDTH_M) > 0.15:
+                    hyps.append((ml, shift_line(ml, LANE_WIDTH_M, source, 0.5 * W_GUIDE), f"mask-left-nom:{source}"))
+            for ref in refs:
+                ref_x_n = eval_x(ref, z_n)
+                x_c = float(np.clip(0.0, xln + 0.5 * LANE_WIDTH_M, xrn - 0.5 * LANE_WIDTH_M))
+                dl = (x_c - 0.5 * LANE_WIDTH_M) - ref_x_n
+                dr = (x_c + 0.5 * LANE_WIDTH_M) - ref_x_n
+                hyps.append((shift_line(ref, dl, source, 0.0), shift_line(ref, dr, source, 0.0), f"mask-clamp:{source}"))
+                if flaring and xrn > HALF_CAR_M:
+                    dr_r = min(xrn, LANE_WIDTH_M - HALF_CAR_M) - ref_x_n
+                    hyps.append((shift_line(ref, dr_r - LANE_WIDTH_M, source, 0.5 * W_GUIDE),
+                                 shift_line(ref, dr_r, source, 0.5 * W_GUIDE), f"mask-right-flare:{source}"))
+    elif mr is not None:
+        w_s = LANE_WIDTH_M * float(np.hypot(1.0, mr["a"])) if abs(mr["a"]) > MAX_SLOPE else LANE_WIDTH_M
+        hyps.append((shift_line(mr, -w_s, source, 0.5 * W_GUIDE), mr, f"mask-right:{source}"))
+    elif ml is not None:
+        w_s = LANE_WIDTH_M * float(np.hypot(1.0, ml["a"])) if abs(ml["a"]) > MAX_SLOPE else LANE_WIDTH_M
+        hyps.append((ml, shift_line(ml, w_s, source, 0.5 * W_GUIDE), f"mask-left:{source}"))
+    return hyps
+
+
+def car_inside(l, r, tol=CAR_TOL_M, use_poly=True):
+    z_near = Z_RANGE[0]
+    xl_near, xr_near = eval_x(l, z_near, use_poly), eval_x(r, z_near, use_poly)
+    xl_mid = 0.5 * (eval_x(l, 0.0, use_poly) + xl_near)
+    xr_mid = 0.5 * (eval_x(r, 0.0, use_poly) + xr_near)
+    a_mean = 0.5 * (l["a"] + r["a"])
+    tol_l = tol + max(0.0, 0.5 * a_mean * z_near)
+    tol_r = tol + max(0.0, -0.5 * a_mean * z_near)
+    contains_car = (xl_mid < 0.0 or xl_near < 0.0) and (xr_mid > 0.0 or xr_near > 0.0)
+    return contains_car and (xl_near < tol_l and xr_near > -tol_r) and (xl_mid < tol_r and xr_mid > -tol_l)
+
+
+def obstacle_penalty(l, r, obs_boxes, use_poly=True):
+    """Penalizza ipotesi i cui bordi attraversano un ostacolo o inglobano veicoli laterali/parcheggiati."""
+    if not obs_boxes:
+        return 0.0
+    pen = 0.0
+    a_lane = 0.5 * (l["a"] + r["a"])
+    for box in obs_boxes:
+        if is_lead_box(box, a_lane):
+            continue
+        zs = np.array([box["z_min"], 0.5 * (box["z_min"] + box["z_max"]), box["z_max"]])
+        pl = l.get("poly") if use_poly else None
+        pr = r.get("poly") if use_poly else None
+        xl = boundary_x(pl, zs) if (pl is not None and pl["c"] != 0.0) else (l["a"] * zs + l["b"])
+        xr = boundary_x(pr, zs) if (pr is not None and pr["c"] != 0.0) else (r["a"] * zs + r["b"])
+        x_obs_c = 0.5 * (box["x_min"] + box["x_max"])
+        dx_o = a_lane * (zs - box["z_min"]) if (box["x_min"] > 0.0 and a_lane > 0.0) or (box["x_max"] < 0.0 and a_lane < 0.0) else 0.0
+        tol_o = CAR_TOL_M if box["z_min"] > Z_REF else 0.0
+        hit_l = (box["x_min"] + dx_o + tol_o < xl) & (xl < box["x_max"] + dx_o - tol_o)
+        hit_r = (box["x_min"] + dx_o + tol_o < xr) & (xr < box["x_max"] + dx_o - tol_o)
+        if hit_l.any() or hit_r.any():
+            pen += W_OBS_SLICE * float(max(hit_l.mean(), hit_r.mean()))
+        elif np.all((xl <= x_obs_c) & (x_obs_c <= xr)) and abs(x_obs_c) >= HALF_CAR_M:
+            pen += W_OBS_PARKED
+    return pen
+
+
+def lane_road_frac(l, r, road, valid, use_poly=True):
+    """Frazione del poligono corsia (parte visibile in BEV) che ricade sulla road_mask."""
+    pl = l.get("poly") if use_poly else None
+    pr = r.get("poly") if use_poly else None
+    xl = boundary_x(pl) if (pl is not None and pl["c"] != 0.0) else (l["a"] * _Z_ROW + l["b"])
+    xr = boundary_x(pr) if (pr is not None and pr["c"] != 0.0) else (r["a"] * _Z_ROW + r["b"])
+    cl, cr = (xl - X_RANGE[0]) * PX_PER_M, (xr - X_RANGE[0]) * PX_PER_M
+    cols = np.arange(road.shape[1])[None, :] + 0.5
+    lane = (cols >= cl[:, None]) & (cols <= cr[:, None]) & valid
+    area = int(lane.sum())
+    return float((lane & (road > 0)).sum() / area) if area > 0 else 0.0
+
+
+# ---------------- centreline (che parte dalla camera), curvatura, lookahead ----------------
 def ego_centerline(curved, z_merge=CAM_MERGE_Z_M):
     """Traiettoria centrale che parte dalla camera in (x=0, z=0, dx/dz=0) e si raccorda
     dolcemente alla mezzeria geometrica della corsia entro `z_merge`."""
@@ -739,28 +757,16 @@ def ego_centerline(curved, z_merge=CAM_MERGE_Z_M):
     x = 0.5 * (boundary_x(curved[0], z) + boundary_x(curved[1], z))
     c_l, a_l, b_l = [float(v) for v in np.polyfit(z, x, 2)]
 
-    # Posizione e pendenza della mezzeria corsia al punto di raccordo z_merge
     zm = float(z_merge)
     xm = c_l * zm ** 2 + a_l * zm + b_l
     sm = 2.0 * c_l * zm + a_l
 
-    # Cubica di Hermite x(z) = d*z^3 + c*z^2 con x(0)=0, x'(0)=0, x(zm)=xm, x'(zm)=sm
     c_h = (3.0 * xm - sm * zm) / (zm ** 2)
     d_h = (sm * zm - 2.0 * xm) / (zm ** 3)
-    return dict(
-        d=float(d_h),
-        c=float(c_h),
-        a=0.0,
-        b=0.0,
-        zm=zm,
-        lane_c=c_l,
-        lane_a=a_l,
-        lane_b=b_l,
-    )
+    return dict(d=float(d_h), c=float(c_h), a=0.0, b=0.0, zm=zm, lane_c=c_l, lane_a=a_l, lane_b=b_l)
 
 
 def eval_centerline(center, z):
-    """Valuta la traiettoria che parte dalla camera per un array o scalare z."""
     z_arr = np.asarray(z, dtype=float)
     zm = center.get("zm")
     if zm is None:
@@ -790,7 +796,6 @@ def curvature_at(center, z):
 
 
 def lookahead_point(center, lookahead=LOOKAHEAD_M):
-    """First point of the camera-aligned centreline at distance >= lookahead from the vehicle (x=0, z=EGO_Z_M)."""
     z = np.linspace(CAM_DRAW_START_Z_M, Z_RANGE[1], 250)
     x = eval_centerline(center, z)
     ok = np.flatnonzero(np.hypot(x, z - EGO_Z_M) >= lookahead)
@@ -799,7 +804,6 @@ def lookahead_point(center, lookahead=LOOKAHEAD_M):
 
 
 def draw_prediction(img, M_inv, center, target):
-    """Blue centreline starting from the bottom edge of the camera and red lookahead dot on the image (in place)."""
     z = np.linspace(CAM_DRAW_START_Z_M, Z_RANGE[1], 300)
     x = eval_centerline(center, z)
     pts_uv = project_bev_xz(x, z, M_inv)
@@ -816,9 +820,9 @@ def draw_prediction(img, M_inv, center, target):
 # ---------------- disegno e prospettiva ----------------
 def line_on_image(line, M_inv, x_range=X_RANGE, z_range=Z_RANGE, px_per_m=PX_PER_M):
     z = np.linspace(z_range[0], z_range[1], 100)
-    zc = np.clip(z, *line.get("zr", z_range))          # parabola only inside the support
+    zc = np.clip(z, *line.get("zr", z_range))
     c = line.get("c", 0.0)
-    x = c * zc ** 2 + line["a"] * zc + line["b"] + (2 * c * zc + line["a"]) * (z - zc)   # tangent outside
+    x = c * zc ** 2 + line["a"] * zc + line["b"] + (2 * c * zc + line["a"]) * (z - zc)
     col = (x - x_range[0]) * px_per_m
     row = (z_range[1] - z) * px_per_m
     points_px = np.column_stack((col, row)).astype(np.float32).reshape(-1, 1, 2)
@@ -826,7 +830,6 @@ def line_on_image(line, M_inv, x_range=X_RANGE, z_range=Z_RANGE, px_per_m=PX_PER
 
 
 def lane_polygon(line_lft, line_rgt, M_inv):
-    """Polygon (original image pixels) between the two boundaries."""
     lf = line_on_image(line_lft, M_inv)
     rg = line_on_image(line_rgt, M_inv)
     return np.vstack((lf, rg[::-1])).astype(np.int32)
@@ -844,181 +847,374 @@ def draw_line(img, M_inv, line_lft, line_rgt, alpha=0.35):
     return out
 
 
-def marking_support(img_tresh, road, a_ref, obs_ground=None):
-    """Supporto pesato della migliore linea candidata che sta DENTRO la strada (road_mask erosa di INTERIOR_ERODE_M).
-    I bordi della carreggiata restano fuori dalla maschera erosa: quello che rimane e' quasi solo vernice.
-    Esclude anche l'impronta a terra degli ostacoli rilevati."""
-    k = int(round(INTERIOR_ERODE_M * PX_PER_M))
-    inner = cv2.erode((road > 0).astype(np.uint8) * 255, np.ones((2 * k + 1, 2 * k + 1), np.uint8))
-    if obs_ground is not None and obs_ground.any():
-        inner = cv2.bitwise_and(inner, cv2.bitwise_not(obs_ground))
-    d = points_in_meters(cv2.bitwise_and(img_tresh, inner))
-    p = np.column_stack((d["x"], d["z"]))
-    if len(p) < MIN_INLIERS:
-        return 0.0
-    cands = vote_candidates(p, a_ref) if a_ref is not None else []
-    if not cands:
-        cands = find_candidates(p, slope_ref=a_ref)
-    return max((c["w_inl"] for c in cands), default=0.0)
-
-
-def lane_from_masks(gl, gr, road, obs_body=None):
-    """Stima senza marcature: bordi della maschera ego se ci sono entrambi, altrimenti corsia dalla sola road_mask.
-    Restituisce (sinistra, destra, nome) oppure None."""
-    if gl is not None and gr is not None:
-        mk = lambda l: dict(a=l["a"], b=l["b"], inliers=None, n_iter=0, stimata=True, source="lane")
-        return mk(gl), mk(gr), "no-marks:ego"
-    res = lane_from_road(road, obs_body=obs_body, full_road=True)
-    if res is not None:
-        return res[0], res[1], "no-marks:road"
-    return None
-
-
 # ---------------- funzione principale di fitting ----------------
 def lane_fitting(img_tresh, img, M_inv, guide=None):
-
     pts_dict = points_in_meters(img_tresh)
     pts = np.column_stack((pts_dict["x"], pts_dict["z"]))
 
-    ego_wide = guide_too_wide(guide)
-    if ego_wide:                                        # maschera ego troppo larga: declassata a guida "road", niente bordi ne' direzione
-        road_m = guide.get("road")
-        guide = {**guide, "source": "road", "mask": road_m if (road_m is not None and road_m.any()) else None}
-    gl, gr = guide_borders(guide)
-    a_ref = None if ego_wide else road_direction(guide)  # direzione della maschera (strada o corsia ego)
-    # Curva troppo stretta: la BEV distorce troppo, la direzione dalla maschera non è affidabile
-    if a_ref is not None and abs(a_ref) > SHARP_TURN_SLOPE:
-        a_ref = None
     road = guide.get("road") if guide is not None else None
     valid = guide.get("valid") if guide is not None else None
     obs_body = guide.get("obs_body") if guide is not None else None
-    obs_ground = guide.get("obs_ground") if guide is not None else None
     obs_boxes = guide.get("obs_boxes", ()) if guide is not None else ()
     have_road = road is not None and valid is not None and road.any()
 
-    cands = vote_candidates(pts, a_ref) if (USE_VOTING and a_ref is not None) else []
-    if not cands:                                       # nessuna direzione o nessun picco: RANSAC come prima
+    # 1) Bordi maschera strada (ritagliati su ostacoli laterali) e validazione guida ego
+    valid_rf = valid
+    if have_road and obs_boxes:
+        lead_zs = [b["z_min"] for b in obs_boxes if is_lead_box(b)]
+        if lead_zs and min(lead_zs) > Z_RANGE[0] + 1.5:
+            valid_rf = valid & (_Z_ROW[:, None] <= min(lead_zs))
+    road_c, ob_road = clip_side_obstacles(road, obs_body, obs_boxes) if have_road else (None, obs_body)
+    road_gl = mask_border_line(road_c, "left", obs_body=ob_road, source="road") if have_road else None
+    road_gr = mask_border_line(road_c, "right", obs_body=ob_road, source="road") if have_road else None
+    road_mid = mid_road_line(road_gl, road_gr, "road") if have_road else None
+
+    gl = gr = None
+    ego_wide = False
+    ego_narrow = False
+    ego_turn_bay = None
+    ego_narrow_r = None
+    if guide is not None and guide.get("mask") is not None and guide.get("source") == "lane":
+        widths = (guide["mask"] > 0).sum(1) / PX_PER_M
+        widths = widths[widths > 0]
+        p75_w = float(np.percentile(widths, 75)) if len(widths) else 0.0
+        ego_slope = 0.0
+        if obs_boxes:
+            has_r = any(b["x_min"] > 0.0 and not is_lead_box(b) for b in obs_boxes)
+            has_l = any(b["x_max"] < 0.0 and not is_lead_box(b) for b in obs_boxes)
+            if has_r != has_l:
+                ref_side = mask_border_line(guide["mask"], "left" if has_r else "right", obs_body=obs_body, source="lane")
+                if ref_side is not None:
+                    ego_slope = ref_side["a"]
+            elif has_r and has_l:
+                raw_el = mask_border_line(guide["mask"], "left", obs_body=obs_body, source="lane")
+                raw_er = mask_border_line(guide["mask"], "right", obs_body=obs_body, source="lane")
+                a_e = mask_direction(raw_el, raw_er)
+                if a_e is not None:
+                    ego_slope = a_e
+        ego_c, ob_ego = clip_side_obstacles(guide["mask"], obs_body, obs_boxes, slope=ego_slope)
+        egl = mask_border_line(ego_c, "left", obs_body=ob_ego, source="lane")
+        egr = mask_border_line(ego_c, "right", obs_body=ob_ego, source="lane")
+        narrow_near = (egl is not None and egr is not None and x_at(egr) - x_at(egl) <= LANE_W_MIN)
+        ego_narrow = narrow_near and p75_w <= EGO_GUIDE_MAX_W_M
+        if narrow_near and (p75_w > EGO_GUIDE_MAX_W_M or egl["poly"]["c"] >= CURV_AGREE):
+            ego_turn_bay = egl
+        elif ego_narrow and eval_x(egl, Z_RANGE[0]) > 0.0 and eval_x(egr, Z_RANGE[0]) >= HALF_CAR_M:
+            ego_narrow_r = egr
+        bad_w = narrow_near or (egl is not None and egr is not None and x_at(egr) - x_at(egl) > EGO_GUIDE_MAX_W_M)
+        ego_road_frac = float((guide["mask"] > 0).sum() / max((road > 0).sum(), 1)) if have_road else 0.0
+        whole_road_ego = ego_road_frac >= ROAD_MIN_FRAC and p75_w > LANE_W_MAX
+        if p75_w > EGO_GUIDE_MAX_W_M or bad_w or whole_road_ego:
+            ego_wide = True
+            guide = {**guide, "source": "road", "mask": road if have_road else None}
+        else:
+            gl, gr = egl, egr
+
+    # 2) Direzione di riferimento sempre ricavata dalla guida valida o dalla maschera strada
+    a_ref = mask_direction(gl, gr) if (gl is not None or gr is not None) else mask_direction(road_gl, road_gr)
+    if ego_turn_bay is not None and a_ref is not None and a_ref - ego_turn_bay["a"] > DIR_AGREE:
+        a_ref = ego_turn_bay["a"]
+
+    # 3) Estrazione rette candidate (voto guidato da a_ref, ripiego RANSAC) e upgrade curve marcate
+    cands = vote_candidates(pts, a_ref) if a_ref is not None else []
+    if not cands:
         cands = find_candidates(pts, slope_ref=a_ref)
-    if not cands and a_ref is not None:                 # rete di sicurezza: direzione sbagliata -> senza vincolo
+    if not cands and a_ref is not None:
         cands = find_candidates(pts)
+    upgrade_curved_cands(cands, pts)
 
-    # Filtrare candidate troppo lontane dalla guida ego (o dal veicolo lungo a_ref) quando la guida ego è affidabile
-    if guide is not None and guide.get("source") == "lane" and not ego_wide and cands:
-        ref_x = 0.5 * (x_at(gl) + x_at(gr)) if (gl is not None and gr is not None) else (a_ref or 0.0) * Z_REF
-        cands = [c for c in cands if abs(x_at(c) - ref_x) <= MAX_CAND_DIST_FROM_CAR]
+    guided = gl is not None and gr is not None
+    hits = [any(abs(x_at(c) - x_at(g)) < 0.6 for c in cands) for g in (gl, gr) if g is not None]
+    strong_hits = [
+        any(abs(x_at(c) - x_at(g)) < 0.6 and (c["w_inl"] >= W_GUIDE or (c["w_inl"] >= 0.5 * W_GUIDE and np.ptp(pts[c["inliers"], 1]) >= 0.5 * (Z_RANGE[1] - Z_RANGE[0]))) for c in cands)
+        for g in (gl, gr)
+    ] if guided else [False, False]
+    odd_w = guided and abs(x_at(gr) - x_at(gl) - LANE_WIDTH_M) > GUIDE_REJECT_M
+    guide_trusted = guided and any(strong_hits) and (all(hits) if odd_w else True)
+    if guided and not guide_trusted and a_ref is not None:
+        a_road = mask_direction(road_gl, road_gr)
+        if a_road is not None and 0.5 * SLOPE_TOL < abs(a_road - a_ref) <= DIR_AGREE:
+            cands_r = vote_candidates(pts, a_road)
+            if cands_r and max(c["w_inl"] for c in cands_r) >= W_SUPPORT_CAP and max(c["w_inl"] for c in cands_r) > max((c["w_inl"] for c in cands), default=0.0):
+                a_ref, cands = a_road, cands_r
+                upgrade_curved_cands(cands, pts)
 
-    # ---- gate: ci sono marcature dentro la strada? Se no, si usa un cordolo forte o le maschere ----
-    msup = marking_support(img_tresh, road, a_ref, obs_ground=obs_ground) if have_road else None
-    min_mark_thr = MARKING_MIN_SUPPORT
-    if have_road and obs_ground is not None and obs_ground.any():
-        visible_frac = float(((road > 0) & (obs_ground == 0)).sum() / (road > 0).sum())
-        min_mark_thr = MARKING_MIN_SUPPORT * float(np.clip(visible_frac, 0.4, 1.0))
-    no_marks = msup is not None and msup < min_mark_thr
-    if no_marks:
+    # 4) Generazione unificata delle ipotesi di corsia ego: (sx, dx, sel, tag, is_single_default)
+    hyps = []
+    for i, l in enumerate(cands):
+        for j, r in enumerate(cands):
+            if i != j and x_at(l) < x_at(r):
+                hyps.append((l, r, dict(left=i, right=j), "pair", False))
+    for i, c in enumerate(cands):
+        for b_r in (gr, road_gr, road_mid):
+            if b_r is not None and x_at(c) < x_at(b_r):
+                tag = "single+road-mid" if b_r is road_mid else f"single+{b_r['source']}"
+                hyps.append((c, b_r, dict(left=i, right=None), tag, False))
+        for b_l in (gl, road_gl, road_mid):
+            if b_l is not None and x_at(b_l) < x_at(c):
+                tag = "single+road-mid" if b_l is road_mid else f"single+{b_l['source']}"
+                hyps.append((b_l, c, dict(left=None, right=i), tag, False))
+    for i, c in enumerate(cands):
+        hyps.append((c, shift_line(c, LANE_WIDTH_M, "default"), dict(left=i, right=None), "single+default", True))
+        hyps.append((shift_line(c, -LANE_WIDTH_M, "default"), c, dict(left=None, right=i), "single+default", True))
+        if ((c.get("poly") is not None and c["poly"]["c"] != 0.0) or (road_mid is None and c["w_inl"] >= W_GUIDE)) and road_gl is not None:
+            w_road = eval_x(c, Z_RANGE[0]) - eval_x(road_gl, Z_RANGE[0])
+            if LANE_W_MAX < w_road <= 2.0 * LANE_W_MAX:
+                w_h = float(np.clip(0.5 * w_road, LANE_W_MIN, LANE_W_MAX))
+                hyps.append((shift_line(c, -w_h, "road", 0.5 * W_GUIDE), c, dict(left=None, right=i), "single+road-half", False))
+        if road_gr is not None and (
+            (c.get("poly") is not None and c["poly"]["c"] != 0.0)
+            or (c["w_inl"] >= W_GUIDE and (road_gr["poly"]["c"] != 0.0 or (ego_narrow and (c["a"] - road_gr["a"] > 0.0 or road_gr["a"] - c["a"] > 0.5 * SLOPE_TOL))))
+        ):
+            w_r = (x_at(road_gr) - x_at(c)) if (ego_narrow and road_gr["a"] - c["a"] > 0.5 * SLOPE_TOL) else (eval_x(road_gr, Z_RANGE[0]) - eval_x(c, Z_RANGE[0]))
+            min_wr = (LANE_W_MIN - HALF_CAR_M) if ego_narrow else LANE_W_MIN
+            if min_wr < w_r <= LANE_W_MAX:
+                hyps.append((c, shift_line(c, min(w_r, LANE_WIDTH_M), "road", W_GUIDE), dict(left=i, right=None), "single+road-right", False))
+        if c["w_inl"] >= W_SUPPORT_CAP and obs_boxes:
+            r_gaps = [b["x_min"] - eval_x(c, b["z_max"]) for b in obs_boxes if b["x_min"] > 0.0 and not is_lead_box(b, c["a"])]
+            if r_gaps and LANE_W_MIN < min(r_gaps) < LANE_WIDTH_M:
+                hyps.append((c, shift_line(c, min(r_gaps) - CAR_TOL_M, "default"), dict(left=i, right=None), "single+default", True))
+    if gl is not None or gr is not None:
+        for l, r, tag in mask_lane_hypotheses(gl, gr, "lane"):
+            hyps.append((l, r, dict(left=None, right=None), tag, False))
+    if ego_turn_bay is not None:
+        mp_tb = ego_turn_bay["mask_pts"]
+        p1 = np.polyfit(mp_tb[:, 1], mp_tb[:, 0], 2)
+        inl_tb = np.abs(mp_tb[:, 0] - np.polyval(p1, mp_tb[:, 1])) <= 2.0 * VOTE_BAND_M
+        if int(inl_tb.sum()) >= 0.75 * len(mp_tb):
+            z2, x2 = mp_tb[inl_tb, 1], mp_tb[inl_tb, 0]
+            ct, at, bt = np.polyfit(z2, x2, 2)
+            rlt = np.sum((x2 - np.polyval(np.polyfit(z2, x2, 1), z2)) ** 2)
+            rqt = np.sum((x2 - np.polyval([ct, at, bt], z2)) ** 2)
+            if CURV_AGREE <= abs(ct) <= 0.5 * MAX_CURVATURE and rqt <= 0.25 * rlt:
+                ego_turn_bay = {**ego_turn_bay, "poly": dict(c=float(ct), a=float(at), b=float(bt), zr=(float(z2.min()), float(z2.max())), kind="curved")}
+        hyps.append((ego_turn_bay, shift_line(ego_turn_bay, LANE_WIDTH_M - HALF_CAR_M, "lane", W_GUIDE), dict(left=None, right=None), "mask-half:lane", False))
+    if ego_narrow_r is not None:
+        hyps.append((shift_line(ego_narrow_r, -LANE_WIDTH_M, "lane", W_GUIDE), ego_narrow_r, dict(left=None, right=None), "mask-right-nom:lane", False))
+    if have_road:
+        xr_anc = None
+        if gr is not None and gr.get("mask_pts") is not None:
+            near_gr = gr["mask_pts"][gr["mask_pts"][:, 1] <= Z_RANGE[0] + 2.0, 0]
+            if len(near_gr):
+                xr_anc = float(np.median(near_gr))
+        for l, r, tag in mask_lane_hypotheses(road_gl, road_gr, "road", xr_anchor=xr_anc):
+            hyps.append((l, r, dict(left=None, right=None), tag, False))
+
+    # 5) Valutazione unificata con vincoli fisici (larghezza, parallelismo, auto dentro, su strada, ostacoli)
+    def side_sup(line):
+        if line.get("inliers") is not None:
+            return min(line.get("w_inl", 0.0), W_SUPPORT_CAP)
+        if "mask_sup" in line:
+            return line["mask_sup"]
+        return W_GUIDE if line.get("mask_pts") is not None else 0.0
+
+    def eval_hyp(l, r, tag_h, is_single_default, use_guide):
+        xl, xr = x_at(l), x_at(r)
+        larg = xr - xl
+        strong_pair = tag_h == "pair" and min(l.get("w_inl", 0.0), r.get("w_inl", 0.0)) >= W_SUPPORT_CAP
+        narrow_ok = ego_narrow and (
+            (tag_h == "pair" and min(l.get("w_inl", 0.0), r.get("w_inl", 0.0)) >= W_GUIDE
+             and np.ptp(pts[l["inliers"], 1]) >= MIN_SEPARATION_M and np.ptp(pts[r["inliers"], 1]) >= MIN_SEPARATION_M)
+            or (tag_h in ("single+road", "single+road-right") and max(l.get("w_inl", 0.0), r.get("w_inl", 0.0)) >= W_GUIDE)
+        )
+        min_w = (LANE_W_MIN - HALF_CAR_M) if narrow_ok else LANE_W_MIN
+        max_w = (LANE_W_MAX + HALF_CAR_M) if strong_pair else (EGO_GUIDE_MAX_W_M if (use_guide and guided) else LANE_W_MAX)
+        if not (min_w < larg < max_w):
+            return -np.inf, 0.0, 0.0
+        has_mask = bool(l.get("mask_pts") is not None or r.get("mask_pts") is not None)
+        if abs(l["a"] - r["a"]) > (DIR_AGREE if has_mask else SLOPE_TOL):
+            return -np.inf, 0.0, 0.0
+        lc = l["poly"]["c"] if l.get("poly") is not None else 0.0
+        rc = r["poly"]["c"] if r.get("poly") is not None else 0.0
+        l_pts = l.get("inliers") is not None or l.get("mask_inliers") is not None or lc != 0.0
+        r_pts = r.get("inliers") is not None or r.get("mask_inliers") is not None or rc != 0.0
+        l_sc = l.get("poly") is not None and (l.get("w_inl", 0.0) >= W_SUPPORT_CAP or (l.get("w_inl", 0.0) >= 0.5 * W_SUPPORT_CAP and l["poly"].get("rq_rl", 1.0) <= 0.15))
+        r_sc = r.get("poly") is not None and (r.get("w_inl", 0.0) >= W_SUPPORT_CAP or (r.get("w_inl", 0.0) >= 0.5 * W_SUPPORT_CAP and r["poly"].get("rq_rl", 1.0) <= 0.15))
+        will_curve = (
+            (lc != 0.0 and rc != 0.0 and abs(lc - rc) <= CURV_AGREE)
+            or (lc != 0.0 and not r_pts)
+            or (rc != 0.0 and not l_pts)
+            or (lc != 0.0 and l.get("inliers") is not None and rc == 0.0 and r.get("inliers") is None and (abs(lc) <= CURV_AGREE or l_sc))
+            or (rc != 0.0 and r.get("inliers") is not None and lc == 0.0 and l.get("inliers") is None and (abs(rc) <= CURV_AGREE or r_sc))
+        )
+        if not car_inside(l, r, use_poly=will_curve):
+            return -np.inf, 0.0, 0.0
+        z_n = Z_RANGE[0]
+        if tag_h == "pair" and have_road:
+            wl_p, wr_p = l.get("w_inl", 0.0), r.get("w_inl", 0.0)
+            if max(wl_p, wr_p) < 0.5 * W_GUIDE or (
+                min(wl_p, wr_p) < 0.5 * W_GUIDE
+                and (eval_x(l, z_n, will_curve) > -HALF_CAR_M or eval_x(r, z_n, will_curve) < HALF_CAR_M)
+            ) or (
+                float(pts[l["inliers"], 1].min()) > z_n + 4.0 and float(pts[r["inliers"], 1].min()) > z_n + 4.0
+                and abs(l["a"]) <= SLOPE_TOL and abs(r["a"]) <= SLOPE_TOL
+                and (eval_x(r, Z_RANGE[1], will_curve) < 0.0 or eval_x(l, Z_RANGE[1], will_curve) > 0.0)
+            ):
+                return -np.inf, 0.0, 0.0
+        if is_single_default:
+            real_sd = l if l.get("inliers") is not None else (r if r.get("inliers") is not None else None)
+            if have_road and (max(l.get("w_inl", 0.0), r.get("w_inl", 0.0)) < 0.5 * W_GUIDE or (
+                real_sd is not None and real_sd.get("w_inl", 0.0) < W_GUIDE and np.ptp(pts[real_sd["inliers"], 1]) < MIN_SEPARATION_M
+            )):
+                return -np.inf, 0.0, 0.0
+            xl_n, xr_n = eval_x(l, z_n, will_curve), eval_x(r, z_n, will_curve)
+            if will_curve:
+                if xl_n > -HALF_CAR_M or xr_n < HALF_CAR_M:
+                    return -np.inf, 0.0, 0.0
+            else:
+                xl_m, xr_m = 0.5 * (eval_x(l, 0.0, False) + xl_n), 0.5 * (eval_x(r, 0.0, False) + xr_n)
+                if max(xl_n, xl_m) > -HALF_CAR_M or min(xr_n, xr_m) < HALF_CAR_M:
+                    return -np.inf, 0.0, 0.0
+        is_left_half = tag_h.startswith("mask-left") or (tag_h == "single+road-mid" and r.get("inliers") is None)
+        if is_left_half and eval_x(r, z_n, will_curve) < HALF_CAR_M:
+            return -np.inf, 0.0, 0.0
+        if (tag_h.startswith("mask-right") or (tag_h in ("single+road", "single+lane", "single+road-mid") and max(l.get("w_inl", 0.0), r.get("w_inl", 0.0)) < W_GUIDE)) and not will_curve and 0.5 * (eval_x(l, 0.0, False) + eval_x(l, z_n, False)) > HALF_CAR_M:
+            return -np.inf, 0.0, 0.0
+        if tag_h == "mask:lane" and road_gr is not None:
+            xr_n_m = eval_x(r, z_n, will_curve)
+            if (xr_n_m < 0.5 * HALF_CAR_M and eval_x(road_gr, z_n) - xr_n_m >= LANE_W_MIN) or (
+                xr_n_m > eval_x(road_gr, z_n) + HALF_CAR_M and eval_x(l, z_n, will_curve) > -HALF_CAR_M
+            ):
+                return -np.inf, 0.0, 0.0
+        if tag_h in ("single+lane", "single+road") and not will_curve:
+            real_s = l if l.get("inliers") is not None else (r if r.get("inliers") is not None else None)
+            if real_s is not None and real_s.get("w_inl", 0.0) < 2.0 * W_GUIDE and np.ptp(pts[real_s["inliers"], 1]) < MIN_SEPARATION_M:
+                return -np.inf, 0.0, 0.0
+        if tag_h == "single+road-mid" and l.get("inliers") is None and (
+            (eval_x(l, z_n, will_curve) > -0.5 * HALF_CAR_M and eval_x(l, Z_RANGE[1], will_curve) > 0.0)
+            or (xr < HALF_CAR_M and eval_x(r, Z_RANGE[1], will_curve) < 0.0 and abs(0.5 * (l["a"] + r["a"])) <= SLOPE_TOL)
+        ):
+            return -np.inf, 0.0, 0.0
+        if not strong_pair:
+            w_n = eval_x(r, z_n, will_curve) - eval_x(l, z_n, will_curve)
+            w_f = eval_x(r, Z_RANGE[1], will_curve) - eval_x(l, Z_RANGE[1], will_curve)
+            if max(w_n, w_f) > EGO_GUIDE_MAX_W_M or min(w_n, w_f) < min_w - HALF_CAR_M:
+                return -np.inf, 0.0, 0.0
+
+        g_pen = 0.0
+        if use_guide and guided:
+            dl, dr = abs(xl - x_at(gl)), abs(xr - x_at(gr))
+            if (dl > GUIDE_REJECT_M and not (strong_pair and not strong_hits[0])) or (dr > GUIDE_REJECT_M and not (strong_pair and not strong_hits[1])):
+                return -np.inf, 0.0, 0.0
+            g_pen = W_GUIDE * (dl + dr)
+
+        rf = lane_road_frac(l, r, road, valid_rf, use_poly=will_curve) if have_road else 1.0
+        if have_road and rf < ROAD_MIN_FRAC:
+            both_real = (not l.get("stimata")) and (not r.get("stimata"))
+            if not (both_real and min(l.get("w_inl", 0.0), r.get("w_inl", 0.0)) >= 100.0 and rf >= 0.50):
+                return -np.inf, rf, 0.0
+
+        sup = side_sup(l) + side_sup(r)
+        if tag_h == "single+road" and r is road_gr and rf >= 0.95 and abs(l["a"] - r["a"]) <= SLOPE_TOL:
+            m_r = [c["w_inl"] for c in cands if c is not l and c["w_inl"] >= W_GUIDE and abs(x_at(c) - xr) < 0.6 and x_at(c) - xl >= LANE_W_MAX]
+            if m_r:
+                sup += min(max(m_r), W_SUPPORT_CAP) - side_sup(r)
+        if tag_h.startswith("mask-right") or tag_h == "single+road-right":
+            sup += 0.25 * W_GUIDE  # guida a destra: leggera preferenza sulla meta' destra a parita' di supporto
+        a_lane = 0.5 * (l["a"] + r["a"])
+        if will_curve or abs(a_lane) > 2.0 * DIR_AGREE:
+            c_mid = 0.5 * (eval_x(l, z_n, will_curve) + eval_x(r, z_n, will_curve))
+        else:
+            c_mid = 0.25 * (eval_x(l, 0.0, False) + eval_x(r, 0.0, False) + eval_x(l, z_n, False) + eval_x(r, z_n, False))
+        obs_pen = obstacle_penalty(l, r, obs_boxes, use_poly=will_curve)
+        pen = W_CENTER * abs(c_mid)
+        left_curb_hug = (
+            not (use_guide and guided) and road_gl is not None and road_gr is not None
+            and x_at(road_gr) - x_at(road_gl) > LANE_W_MAX
+            and l.get("inliers") is not None and l.get("w_inl", 0.0) < W_SUPPORT_CAP
+            and r.get("w_inl", 0.0) < W_GUIDE
+            and xl < x_at(road_gl) + 0.5 * HALF_CAR_M and c_mid < -HALF_CAR_M
+        )
+        if is_left_half or left_curb_hug:
+            pen += W_GUIDE  # guida a destra: evita la meta' sinistra contromano su strade larghe non marcate
         for c in cands:
-            c["w_inl"] *= 0.5   # declassa ma non elimina: evita di buttare tutto e ricadere su maschere imprecise
-        cands = [c for c in cands if c["w_inl"] >= min_mark_thr * 0.5]
-    fallback = lane_from_masks(gl, gr, road, obs_body=obs_body) if (no_marks and not cands) else None
+            if c is l or c is r or c["w_inl"] < W_GUIDE:
+                continue
+            xc = x_at(c)
+            long_div = c["w_inl"] >= W_SUPPORT_CAP and c.get("inliers") is not None and np.ptp(pts[c["inliers"], 1]) >= 0.5 * (Z_RANGE[1] - Z_RANGE[0])
+            if abs(c["a"] - a_lane) <= SLOPE_TOL and (abs(xc) >= HALF_CAR_M or long_div) and (xl + HALF_CAR_M) < xc < (xr - HALF_CAR_M):
+                pen += min(c["w_inl"], W_SUPPORT_CAP)
+        is_half_road = ("half" in tag_h) or ("road-mid" in tag_h)
+        if not (use_guide and guided) and not is_half_road and not narrow_ok:
+            pen += W_WIDTH * abs(larg - LANE_WIDTH_M)
+        if not strong_pair:
+            pen += W_WIDTH * max(0.0, LANE_W_MIN - min(w_n, w_f))
+        pen += g_pen + W_ROAD * max(0.0, 0.95 - rf) + obs_pen
+        return sup - pen, rf, obs_pen
+
+    best_choice = None
+    best_overall_s = -np.inf
+    for use_guide in ([True, False] if guide_trusted else [False]):
+        best_s = -np.inf
+        cur = None
+        cur_obs = 0.0
+        for l, r, sel_h, tag_h, is_sd in hyps:
+            s, rf, op = eval_hyp(l, r, tag_h, is_sd, use_guide)
+            if s > best_s:
+                best_s = s
+                cur = (l, r, sel_h, tag_h, rf)
+                cur_obs = op
+        if cur is not None and best_s > best_overall_s:
+            best_overall_s = best_s
+            best_choice = cur
+        if cur is not None and cur_obs < W_OBS_SLICE:
+            break
+
+    if best_choice is None and have_road:
+        fallback_hyps = mask_lane_hypotheses(gl, gr, "lane") + mask_lane_hypotheses(road_gl, road_gr, "road")
+        if not any(car_inside(h[0], h[1]) for h in fallback_hyps):
+            rgl_s = mask_border_line(road_c, "left", obs_body=ob_road, source="road", max_slope=2.0 * MAX_SLOPE)
+            rgr_s = mask_border_line(road_c, "right", obs_body=ob_road, source="road", max_slope=2.0 * MAX_SLOPE)
+            fallback_hyps = mask_lane_hypotheses(rgl_s, rgr_s, "road")
+        if not any(car_inside(h[0], h[1]) for h in fallback_hyps):
+            a_fb = a_ref if a_ref is not None else (cands[0]["a"] if cands else 0.0)
+            x_c = 0.0
+            vis_rows = np.flatnonzero(road_c.any(1))
+            if len(vis_rows):
+                cols = np.flatnonzero(road_c[vis_rows[-min(len(vis_rows), 20):]].any(0))
+                if len(cols):
+                    xl_v = X_RANGE[0] + cols[0] / PX_PER_M
+                    xr_v = X_RANGE[0] + cols[-1] / PX_PER_M
+                    x_c = float(np.clip(0.0, xl_v + 0.5 * LANE_WIDTH_M, xr_v - 0.5 * LANE_WIDTH_M)) if xr_v - xl_v >= LANE_WIDTH_M else 0.5 * (xl_v + xr_v)
+            base = dict(a=a_fb, b=x_c - a_fb * Z_RANGE[0], inliers=None, n_iter=0, stimata=True, source="road",
+                        poly=dict(c=0.0, a=a_fb, b=x_c - a_fb * Z_RANGE[0], zr=Z_RANGE, kind="straight"))
+            fallback_hyps = [(shift_line(base, -0.5 * LANE_WIDTH_M, "road"),
+                              shift_line(base, 0.5 * LANE_WIDTH_M, "road"), "mask-clamp:road")]
+        if fallback_hyps:
+            l, r, tag_h = max(
+                fallback_hyps,
+                key=lambda h: (car_inside(h[0], h[1]), lane_road_frac(h[0], h[1], road, valid_rf)),
+            )
+            best_choice = (l, r, dict(left=None, right=None), f"fallback:{tag_h}", lane_road_frac(l, r, road, valid_rf))
 
     ransac_sx = ransac_dx = None
-    stimata = False
     sel = dict(left=None, right=None)
-    road_frac, alt_name = None, None
-
-    if fallback is not None:
-        ransac_sx, ransac_dx, alt_name = fallback
-        stimata = True
-        if have_road:
-            road_frac = lane_road_frac(ransac_sx, ransac_dx, pts, road, valid)
-    else:
-        pair = best_pair(cands, gl, gr, obs_boxes=obs_boxes)
-        hits = [any(abs(x_at(c) - x_at(g)) < GUIDE_TOL_M for c in cands) for g in (gl, gr) if g is not None]
-        odd_width = gl is not None and gr is not None and abs(x_at(gr) - x_at(gl) - LANE_WIDTH_M) > GUIDE_REJECT_M
-        trusted = all(hits) if odd_width else any(hits)
-        if pair is None and not trusted:    # guide unreliable: drop it (an odd-width mask needs both borders confirmed)
-            pair = best_pair(cands, obs_boxes=obs_boxes)
-
-        if pair is not None:
-            ransac_sx, ransac_dx = pair
-            sel = dict(left=_index(cands, pair[0]), right=_index(cands, pair[1]))
-        elif cands:
-            road_gl = mask_border_line(road, "left", obs_body=obs_body) if have_road else None
-            road_gr = mask_border_line(road, "right", obs_body=obs_body) if have_road else None
-            remaining = list(cands)
-            chosen_best = chosen_res = first_attempt = None
-            while remaining:
-                best = pick_anchor(remaining, gl, gr, road_gl=road_gl, road_gr=road_gr)
-                known_is_right = _is_right_side(best, gl, gr, a_ref)
-                result = missing_side_from_guide(best, guide, is_right=known_is_right)
-                if result is None and gl is not None and gr is not None:
-                    # Usa il bordo della maschera ego dal lato mancante
-                    edge = gl if known_is_right else gr
-                    width_check = abs(x_at(best) - x_at(edge))
-                    if LANE_W_MIN < width_check < LANE_W_MAX:
-                        est = dict(a=edge["a"], b=edge["b"], inliers=None, n_iter=0, stimata=True, source="lane")
-                        result = (est, best) if known_is_right else (best, est)
-                if result is None:
-                    result = missing_side(best, is_right=known_is_right)
-                if first_attempt is None:
-                    first_attempt = (best, result)
-                if _anchor_pair_plausible(result[0], result[1], gl, gr, road_gl, road_gr):
-                    chosen_best, chosen_res = best, result
-                    break
-                remaining = [c for c in remaining if c is not best]
-
-            if chosen_res is None:
-                road_res = lane_from_road(road, obs_body=obs_body, full_road=no_marks) if have_road else None
-                if road_res is not None:
-                    ransac_sx, ransac_dx = road_res
-                    alt_name = "anchor-rejected:road"
-                else:
-                    chosen_best, chosen_res = first_attempt
-                    ransac_sx, ransac_dx = chosen_res
-                    sel["right" if _is_right_side(chosen_best, gl, gr, a_ref) else "left"] = _index(cands, chosen_best)
-            else:
-                ransac_sx, ransac_dx = chosen_res
-                sel["right" if _is_right_side(chosen_best, gl, gr, a_ref) else "left"] = _index(cands, chosen_best)
-            stimata = True
-
-        # ---- verifica sulla road_mask: se la corsia scelta sta (quasi) tutta sulla strada non cambia nulla ----
-        if have_road:
-            road_frac = lane_road_frac(ransac_sx, ransac_dx, pts, road, valid) if (ransac_sx and ransac_dx) else 0.0
-            # coppia di linee vere (non stimate) e ben supportate: la si sostituisce solo se la road_mask la contraddice nettamente
-            strong_pair = (pair is not None and ransac_sx is pair[0] and ransac_dx is pair[1]
-                           and min(pair[0]["w_inl"], pair[1]["w_inl"]) >= STRONG_PAIR_SUPPORT)
-            ok_frac = ROAD_OK_FRAC_STRONG if strong_pair else ROAD_OK_FRAC
-            if road_frac < ok_frac:
-                alts = road_alternatives(cands, pair, gl, gr, road, obs_body=obs_body, obs_boxes=obs_boxes, no_marks=no_marks, pts=pts, valid=valid, a_ref=a_ref)
-                choice = pick_alternative(alts, road_frac, pts, road, valid, obs_boxes=obs_boxes)
-                if choice is not None:
-                    (alt_name, ransac_sx, ransac_dx, stimata, sel), road_frac = choice
+    alt_name = None
+    road_frac = None
+    stimata = False
+    if best_choice is not None:
+        ransac_sx, ransac_dx, sel, alt_name, road_frac = best_choice
+        stimata = bool(ransac_sx.get("stimata") or ransac_dx.get("stimata"))
 
     out = dict(points=pts_dict, pts=pts, candidates=cands, ransac_sx=ransac_sx, ransac_dx=ransac_dx,
                stimata=stimata, sel=sel, guide=guide, slope_ref=a_ref, road_frac=road_frac, alt=alt_name,
-               marking_support=msup, no_marks=no_marks, ego_too_wide=ego_wide,
-               supports=sorted((c["w_inl"] for c in cands), reverse=True))   # diagnostic: weighted support of every candidate
+               ego_too_wide=ego_wide, supports=sorted((c["w_inl"] for c in cands), reverse=True))
     if ransac_sx and ransac_dx:
         curved = curved_pair(ransac_sx, ransac_dx, pts)
         out["overlay"] = draw_line(img, M_inv, *curved)
         pred = np.zeros(img.shape[:2], np.uint8)
         cv2.fillPoly(pred, [lane_polygon(*curved, M_inv)], 1)
-        out["pred_mask"] = pred > 0                     # usata da main.py per l'IoU con la GT ego-lane
+        out["pred_mask"] = pred > 0
         out["curved"] = curved
         center = ego_centerline(curved)
         kappa, radius = curvature_at(center, Z_RANGE[0])
         target = lookahead_point(center)
         out.update(center=center, curvature=kappa, radius=radius, target=target)
-        # Sanity check: se la mezzeria corsia è troppo lontana dall'auto la predizione non è affidabile
-        center_x_at_ref = 0.5 * (boundary_x(curved[0], np.array([Z_REF]))[0]
-                                + boundary_x(curved[1], np.array([Z_REF]))[0])
-        if abs(center_x_at_ref) <= MAX_CENTER_OFFSET_M:
-            draw_prediction(out["overlay"], M_inv, center, target)
-        else:
-            out["center_rejected"] = True
+        draw_prediction(out["overlay"], M_inv, center, target)
     return out
 
 
-# ---------------- funzione di debug visivo BEV ----------------
+# ---------------- funzioni di debug visivo BEV ----------------
 def plot_bev_debug(img_tresh, fitting_out, out_path=None):
     fig, ax = plt.subplots(figsize=(7, 8))
     ax.imshow(
@@ -1056,7 +1252,7 @@ def plot_bev_debug(img_tresh, fitting_out, out_path=None):
     ax.set(
         xlabel="x laterale (m)",
         ylabel="z in avanti (m)",
-        title="Bird-Eye View: pixel candidati e inlier RANSAC (Canny)",
+        title="Bird-Eye View: pixel candidati e inlier RANSAC",
         xlim=X_RANGE,
         ylim=Z_RANGE,
     )
@@ -1072,8 +1268,6 @@ def plot_bev_debug(img_tresh, fitting_out, out_path=None):
 
 
 def plot_candidates_thresh(img_tresh, out, out_path=None):
-    """Same look as plot_bev_debug (black thresh image, inlier scatter, fitted line), but for EVERY RANSAC candidate.
-    Selected candidates: solid line + role in the legend. Unselected: dotted line."""
     cmap = plt.get_cmap("tab10")
     fig, ax = plt.subplots(figsize=(7, 8))
     ax.imshow(img_tresh, cmap="gray", origin="upper", extent=(X_RANGE[0], X_RANGE[1], Z_RANGE[0], Z_RANGE[1]), aspect="auto")
@@ -1087,7 +1281,6 @@ def plot_candidates_thresh(img_tresh, out, out_path=None):
         ax.contour((guide["obs_ground"] > 0).astype(float), levels=[0.5], colors="orange", linewidths=1.5, extent=(X_RANGE[0], X_RANGE[1], Z_RANGE[0], Z_RANGE[1]), origin="upper")
         ax.plot([], [], color="orange", label="obstacle footprint")
 
-    # reference direction taken from the mask (magenta dotted, drawn through the car position)
     a_ref = out.get("slope_ref")
     if a_ref is not None:
         zz = np.linspace(Z_RANGE[0], Z_RANGE[1], 100)
@@ -1105,7 +1298,6 @@ def plot_candidates_thresh(img_tresh, out, out_path=None):
                 linestyle="-" if k in role else ":",
                 label=f"#{k} x@mid={x_at(c):+.2f} a={c['a']:+.2f} n={len(inl)}{tag}")
 
-    # estimated side (no inliers): drawn in white because black is invisible on this background
     z = np.linspace(Z_RANGE[0], Z_RANGE[1], 100)
     for key in ("ransac_sx", "ransac_dx"):
         l = out[key]
@@ -1113,7 +1305,7 @@ def plot_candidates_thresh(img_tresh, out, out_path=None):
             ax.plot(l["a"] * z + l["b"], z, "--", color="white", linewidth=2,
                     label=f"estimated ({l.get('source', 'default')})")
 
-    ax.set(xlabel="x lateral (m)", ylabel="z forward (m)", title="Bird-Eye View: all RANSAC candidates (Canny)", xlim=X_RANGE, ylim=Z_RANGE)
+    ax.set(xlabel="x lateral (m)", ylabel="z forward (m)", title="Bird-Eye View: all candidates", xlim=X_RANGE, ylim=Z_RANGE)
     ax.grid(alpha=0.2)
     ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
     fig.tight_layout()
@@ -1125,7 +1317,6 @@ def plot_candidates_thresh(img_tresh, out, out_path=None):
 
 
 def project_bev_xz(x, z, M_inv):
-    """Road coordinates (x lateral, z forward, metres) -> pixel coordinates in the ORIGINAL image."""
     col = (np.asarray(x) - X_RANGE[0]) * PX_PER_M
     row = (Z_RANGE[1] - np.asarray(z)) * PX_PER_M
     pts = np.column_stack((col, row)).astype(np.float32).reshape(-1, 1, 2)
@@ -1133,8 +1324,6 @@ def project_bev_xz(x, z, M_inv):
 
 
 def plot_candidates_image(img, out, M_inv, out_path=None):
-    """Original image + every RANSAC candidate (inliers + fitted line), same colours/legend as plot_candidates_thresh.
-    Selected candidates: solid line. Unselected: dotted line."""
     cmap = plt.get_cmap("tab10")
     fig, ax = plt.subplots(figsize=(14, 5))
     ax.imshow(img)
@@ -1154,7 +1343,6 @@ def plot_candidates_image(img, out, M_inv, out_path=None):
                 linestyle="-" if k in role else ":",
                 label=f"#{k} x@mid={x_at(c):+.2f} a={c['a']:+.2f} n={len(inl)}{tag}")
 
-    # estimated side (no inliers): white dashed over a black underlay, to stay visible on bright asphalt
     z = np.linspace(Z_RANGE[0], Z_RANGE[1], 100)
     for key in ("ransac_sx", "ransac_dx"):
         l = out[key]
@@ -1165,8 +1353,8 @@ def plot_candidates_image(img, out, M_inv, out_path=None):
                     label=f"estimated ({l.get('source', 'default')})")
 
     ax.set_xlim(0, img.shape[1])
-    ax.set_ylim(img.shape[0], 0)            # imshow convention; keeps the image uncropped by the plotted lines
-    ax.set_title("All RANSAC candidates on the original image")
+    ax.set_ylim(img.shape[0], 0)
+    ax.set_title("All candidates on the original image")
     ax.legend(loc="upper left", bbox_to_anchor=(1.01, 1), fontsize=8)
     fig.tight_layout()
     if out_path is not None:

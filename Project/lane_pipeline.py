@@ -138,18 +138,23 @@ def _shift_x(a, s):
 def bright_line_response(gray, valid_bev):
     """Response for 'bright line': a rising edge on the left AND a falling edge on the right.
     Works on the log of the luminance -> relative contrast, independent of shadows.
-      - white line (even in shadow): up then down  -> kept
-      - dark crack / bitumen line:   down then up  -> discarded
-      - shadow border:               single step   -> discarded
+      - white line (even in shadow): up then down and brighter than local road -> kept
+      - dark crack / asphalt strip between cracks: not brighter than median   -> discarded
+      - shadow border:               single step                              -> discarded
     """
     blur = cv2.GaussianBlur(gray, (GAUSS_KSIZE, GAUSS_KSIZE), 0).astype(np.float32)
-    gx = cv2.Sobel(np.log(blur + 10.0), cv2.CV_32F, 1, 0, ksize=3) / 8.0   # /8 -> derivative per pixel
+    log_lum = np.log(blur + 10.0)
+    gx = cv2.Sobel(log_lum, cv2.CV_32F, 1, 0, ksize=3) / 8.0   # /8 -> derivative per pixel
     rise, fall = np.maximum(gx, 0), np.maximum(-gx, 0)
 
     resp = np.zeros_like(gx)
     for w in LINE_W_PX:
         pair = np.minimum(_shift_x(rise, -(w // 2)), _shift_x(fall, w // 2))   # centred on the line centre
         resp = np.maximum(resp, pair)
+
+    # Painted lines must be brighter than the local ~1 m road median (suppresses normal asphalt between dark cracks)
+    bg = cv2.medianBlur(blur.astype(np.uint8), PX_PER_M | 1).astype(np.float32)
+    resp[log_lum - np.log(bg + 10.0) < 3.0 * LINE_GRAD] = 0
 
     safe = cv2.erode(valid_bev.astype(np.uint8), np.ones((2 * LINE_MARGIN_PX + 1,) * 2, np.uint8)) > 0
     resp[~safe] = 0
@@ -163,6 +168,22 @@ def line_bev_pipeline(img_bev, valid_bev):
     # thinning: keep only the local maximum along x (= line centre), 1 px
     peak = (resp >= _shift_x(resp, 1)) & (resp >= _shift_x(resp, -1))
     edges = ((resp > LINE_GRAD) & peak).astype(np.uint8) * 255
+
+    # Suppress strong shadow step-edges where the brightness jump across left/right dwarfs the ridge contrast
+    log_lum = np.log(blur + 10.0)
+    d = PX_PER_M // 3
+    l_bg, r_bg = _shift_x(log_lum, -d), _shift_x(log_lum, d)
+    step = np.abs(l_bg - r_bg)
+    edges[(np.minimum(log_lum - l_bg, log_lum - r_bg) < 0.30 * step) & (step > 10.0 * LINE_GRAD)] = 0
+
+    # Suppress non-white blue road markings (bluer than both neutral gray and the surrounding asphalt)
+    b_blur = cv2.GaussianBlur(img_bev[:, :, 2], (GAUSS_KSIZE, GAUSS_KSIZE), 0).astype(np.float32)
+    r_blur = cv2.GaussianBlur(img_bev[:, :, 0], (GAUSS_KSIZE, GAUSS_KSIZE), 0).astype(np.float32)
+    log_br = np.log(b_blur + 10.0) - np.log(r_blur + 10.0)
+    br_u8 = np.clip((log_br + 1.0) * 127.0, 0, 255).astype(np.uint8)
+    log_br_bg = cv2.medianBlur(br_u8, PX_PER_M | 1).astype(np.float32) / 127.0 - 1.0
+    edges[(log_br > 2.0 * LINE_GRAD) & ((log_br - log_br_bg) > 2.0 * LINE_GRAD)] = 0
+
     return dict(gray=gray, blur=blur, resp=resp, edges=edges)
 
 
@@ -201,10 +222,17 @@ def lane_pipeline(path, img, out_path=None, raw_dets=None):
     guide["obs_ground"] = obs_ground_bev
     guide["obs_boxes"] = obs_boxes
 
-    # 2) line centres inside the road, excluding vehicle reflections/edges: RANSAC/voting points
+    # 2) line centres inside the road, excluding vehicle reflections/edges and ground footprints
+    obs_all = cv2.bitwise_or(obs_body_bev, obs_ground_bev)
     img_thresh = cv2.bitwise_and(steps["edges"], road_keep)
-    if obs_body_bev.any():
-        img_thresh = cv2.bitwise_and(img_thresh, cv2.bitwise_not(obs_body_bev))
+    if obs_all.any():
+        img_thresh = cv2.bitwise_and(img_thresh, cv2.bitwise_not(obs_all))
+    # Fallback: if no edges lie inside ROAD_KEEP_PX, widen margin to catch bright curbs just outside U-Net road
+    if road_mask.any() and int((img_thresh > 0).sum()) < 25:
+        road_keep = widen_mask(road_mask, valid_bev, px=int(2.5 * ROAD_KEEP_PX))
+        img_thresh = cv2.bitwise_and(steps["edges"], road_keep)
+        if obs_all.any():
+            img_thresh = cv2.bitwise_and(img_thresh, cv2.bitwise_not(obs_all))
 
     steps.update(road_keep=road_keep, ego=ego_mask, obs_body=obs_body_bev, final=img_thresh)
     if out_path is not None:
