@@ -35,14 +35,21 @@ if OUT_DIR.is_dir() and next(OUT_DIR.iterdir(), None) is None:
 SINGLE = None
 TYPE = 0        # 0 = um, 1 = umm, 2 = uu
 ALL = True      # True to process all the images (um, umm, uu)
-DEBUG = not ALL and SINGLE is not None  # full debug images only when few images are processed
+DEBUG = not ALL and SINGLE is not None   # full debug images only when few images are processed
+if SET == 'training':
+    wrong = { # none wrong
+        "um": [],
+        "umm": [],
+        "uu":[]
+    }
+else:
+    wrong = {
+        "um": [74],
+        "umm": [3, 47],
+        "uu": [84],
+    }
 
-wrong = {
-    "um": [],
-    "umm": [],
-    "uu": [],
-}
-
+marks = {}          # type -> [(img_idx, interior marking support)]
 supports = {}       # type -> [(img_idx, max candidate support)]
 
 # Inizializza detector COCO (torchvision) una sola volta
@@ -73,6 +80,12 @@ def ego_width_stats():
 
 
 def report():
+    for t, res in marks.items():
+        m = np.array([r[1] for r in res if r[1] >= 0])
+        if len(m):
+            print(f"[{t}] interior marking support: min {m.min():.0f}, p25 {np.percentile(m, 25):.0f}, median {np.median(m):.0f}, p75 {np.percentile(m, 75):.0f}, max {m.max():.0f}; "
+                  f"{(m < lf.MARKING_MIN_SUPPORT).sum()}/{len(m)} under the gate ({lf.MARKING_MIN_SUPPORT:.0f})")
+    print()
     for t, res in supports.items():
         m = np.array([r[1] for r in res])
         print(f"[{t}] max candidate support: min {m.min():.0f}, p25 {np.percentile(m, 25):.0f}, median {np.median(m):.0f}, p75 {np.percentile(m, 75):.0f}, max {m.max():.0f}")
@@ -113,6 +126,9 @@ def execute(img_idx, img_type):
         iou_txt += f", road_frac: {out['road_frac']:.2f}" + (f" [ALT: {out['alt']}]" if out.get("alt") else "")
     sup = out.get("supports", [])
     supports.setdefault(img_type, []).append((img_idx, sup[0] if sup else 0.0))
+    ms = out.get("marking_support")
+    marks.setdefault(img_type, []).append((img_idx, -1.0 if ms is None else ms))
+    iou_txt += f", marks: {'n/a' if ms is None else f'{ms:.0f}'}" + (" [NO MARKS]" if out.get("no_marks") else "")
     src = (out.get("guide") or {}).get("source")
     iou_txt += f", guide: {src}, supp: [{', '.join(f'{s:.0f}' for s in sup[:3])}]"
 
@@ -131,7 +147,6 @@ def execute(img_idx, img_type):
         if obstacles:
             cv2.imwrite(str(OUT_DIR / f"{stem}_overlay.png"), cv2.cvtColor(final_vis, cv2.COLOR_RGB2BGR))
         print(f"type: {img_type}, img: {img_idx}, no lane found. Points: {len(out['pts'])}; candidates: {len(out['candidates'])}{iou_txt}{obs_txt}")
-
 
 if ALL:
     for type, max_img_idx in list(OPTIONS.items()):
