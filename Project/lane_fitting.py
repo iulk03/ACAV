@@ -24,10 +24,12 @@ VOTE_BAND_M = 0.15          # banda attorno al picco / modello parabolico per ri
 MIN_POLY_SPAN_FRAC = 0.35   # frazione minima della profondita' BEV per accettare una parabola
 MAX_CURVATURE = 0.05        # curvatura massima |kappa| [1/m] (R >= 20 m)
 CURV_AGREE = 0.01           # differenza massima |c_sx - c_dx| (e curvatura minima per bordi maschera)
-LOOKAHEAD_M = 10.0          # distanza del punto target rosso sulla mezzeria
-EGO_Z_M = 0.0               # posizione longitudinale del veicolo
-CAM_MERGE_Z_M = 12.0        # distanza z entro cui la traiettoria si raccorda alla mezzeria corsia
-CAM_DRAW_START_Z_M = 4.5    # inizio disegno della traiettoria in avanti
+LOOKAHEAD_M = 12.0          # distanza di lookahead d_la dall'asse posteriore al punto target (m)
+EGO_Z_M = 0.0               # origine longitudinale BEV (usata da obstacle_detection)
+REAR_AXLE_Z_M = -0.81       # posizione longitudinale asse posteriore nel frame BEV (da Tr_imu_to_velo)
+WHEELBASE_M = 2.71          # passo VW Passat B6 KITTI: distanza asse posteriore-anteriore (m)
+COG_Z_M = REAR_AXLE_Z_M + 0.5 * WHEELBASE_M  # baricentro (CoG) stimato a meta' passo nel frame BEV (m)
+CAM_DRAW_START_Z_M = 4.5    # inizio disegno della traiettoria in avanti (m)
 
 # ---------------- 3) Selezione unificata della corsia ego ----------------
 Z_REF = 0.5 * (Z_RANGE[0] + Z_RANGE[1])
@@ -142,17 +144,52 @@ def score_candidate(pts, rows_all, a, b):
     return dict(a=float(a), b=float(b), inliers=inl, n_iter=0, w_inl=float(W_ROW[rows_in].sum()) * purity ** 2)
 
 
+def ransac_1pt(points, slope, threshold=INLINER_TRESHOLD_M, min_inliers=MIN_INLIERS,
+               max_iter=MAX_ITER, p=SUCCESS_PROBABILITY, seed=0):
+    """RANSAC adattivo a 1 punto con pendenza nota (1 parametro b -> n_points=1):
+    estrae tratteggi corti paralleli senza limiti di estensione minima sep_min."""
+    N = len(points)
+    if N < max(1, min_inliers):
+        return None
+    rng = np.random.default_rng(seed)
+    a = float(slope)
+    best_b, n_best, best_mask = None, 0, None
+    k, n_iter = max_iter, 0
+    while n_iter < min(k, max_iter):
+        i = int(rng.integers(0, N))
+        b = float(points[i, 0] - a * points[i, 1])
+        n_iter += 1
+        inliers = line_distance(points, a, b) <= threshold
+        n_inliers = int(inliers.sum())
+        if n_inliers > n_best:
+            best_b, n_best, best_mask = b, n_inliers, inliers
+            k = n_iteration(p, n_best / N, n_points=1)
+    if best_b is None or n_best < min_inliers:
+        return None
+    b = float(np.median(points[best_mask, 0] - a * points[best_mask, 1]))
+    best_mask = line_distance(points, a, b) <= threshold
+    if int(best_mask.sum()) < min_inliers:
+        return None
+    return dict(a=a, b=b, inliers=best_mask, n_iter=n_iter)
+
+
 def find_candidates(points, n=N_CANDIDATES, slope_ref=None):
+    """Estrattore primario basato su RANSAC adattivo (algoritmico):
+      1) Passaggio 1: RANSAC a 2 punti (sep_min=MIN_SEPARATION_M) per estrarre tutte le strisce principali,
+         filtrando gli spigoli trasversali/ombre fuori tolleranza rispetto a slope_ref (se noto).
+      2) Passaggio 2: sui punti rimasti, RANSAC a 1 punto parallelo alla linea dominante trovata al
+         passaggio 1 (o ripiego slope_ref) per catturare anche tratteggi corti (< 4 m)."""
     if len(points) < MIN_INLIERS:
         return []
     rows_all = np.clip(np.round((Z_RANGE[1] - points[:, 1]) * PX_PER_M).astype(int), 0, N_ROWS - 1)
     cands = []
     remaining = np.arange(len(points))
+
     for _ in range(n):
         if len(remaining) < MIN_INLIERS:
             break
         sub = points[remaining]
-        r = ransac(sub, slope_ref=slope_ref)
+        r = ransac(sub, slope_ref=slope_ref, sep_min=MIN_SEPARATION_M)
         if r is None:
             break
         cand = score_candidate(points, rows_all, r["a"], r["b"])
@@ -160,6 +197,25 @@ def find_candidates(points, n=N_CANDIDATES, slope_ref=None):
             cand["n_iter"] = r["n_iter"]
             cands.append(cand)
         remaining = remaining[line_distance(sub, r["a"], r["b"]) > VOTE_NMS_M]
+
+    if len(cands) < n and len(remaining) >= MIN_INLIERS:
+        strong = [c for c in cands if c["w_inl"] >= W_SUPPORT_CAP]
+        slope_hint = max(strong, key=lambda c: c["w_inl"])["a"] if strong else slope_ref
+        if slope_hint is not None:
+            for _ in range(n - len(cands)):
+                if len(remaining) < MIN_INLIERS:
+                    break
+                sub = points[remaining]
+                r = ransac_1pt(sub, slope_hint)
+                if r is None and slope_ref is not None and slope_ref != slope_hint:
+                    r = ransac_1pt(sub, slope_ref)
+                if r is None:
+                    break
+                cand = score_candidate(points, rows_all, r["a"], r["b"])
+                if cand is not None:
+                    cand["n_iter"] = r["n_iter"]
+                    cands.append(cand)
+                remaining = remaining[line_distance(sub, r["a"], r["b"]) > VOTE_NMS_M]
     return cands
 
 
@@ -749,72 +805,151 @@ def lane_road_frac(l, r, road, valid, use_poly=True):
     return float((lane & (road > 0)).sum() / area) if area > 0 else 0.0
 
 
-# ---------------- centreline (che parte dalla camera), curvatura, lookahead ----------------
-def ego_centerline(curved, z_merge=CAM_MERGE_Z_M):
-    """Traiettoria centrale che parte dalla camera in (x=0, z=0, dx/dz=0) e si raccorda
-    dolcemente alla mezzeria geometrica della corsia entro `z_merge`."""
+# ---------------- centerline, curvatura, lookahead e Pure Pursuit ----------------
+def ego_centerline(curved):
+    """Mezzeria geometrica reale della corsia ego x_lane(z) = c*z^2 + a*z + b [m]."""
     z = np.linspace(Z_RANGE[0], Z_RANGE[1], 100)
     x = 0.5 * (boundary_x(curved[0], z) + boundary_x(curved[1], z))
     c_l, a_l, b_l = [float(v) for v in np.polyfit(z, x, 2)]
-
-    zm = float(z_merge)
-    xm = c_l * zm ** 2 + a_l * zm + b_l
-    sm = 2.0 * c_l * zm + a_l
-
-    c_h = (3.0 * xm - sm * zm) / (zm ** 2)
-    d_h = (sm * zm - 2.0 * xm) / (zm ** 3)
-    return dict(d=float(d_h), c=float(c_h), a=0.0, b=0.0, zm=zm, lane_c=c_l, lane_a=a_l, lane_b=b_l)
+    return dict(c=c_l, a=a_l, b=b_l)
 
 
 def eval_centerline(center, z):
     z_arr = np.asarray(z, dtype=float)
-    zm = center.get("zm")
-    if zm is None:
-        return center["c"] * z_arr ** 2 + center["a"] * z_arr + center["b"]
-    d = center.get("d", 0.0)
-    x_hermite = d * z_arr ** 3 + center["c"] * z_arr ** 2 + center["a"] * z_arr + center["b"]
-    x_lane = center["lane_c"] * z_arr ** 2 + center["lane_a"] * z_arr + center["lane_b"]
-    return np.where(z_arr <= zm, x_hermite, x_lane)
+    return center["c"] * z_arr ** 2 + center["a"] * z_arr + center["b"]
 
 
 def curvature_at(center, z):
-    """Signed curvature [1/m] of the trajectory at depth z (positive = curving right) and radius [m]."""
-    zm = center.get("zm")
-    if zm is not None and z <= zm:
-        d = center.get("d", 0.0)
-        slope = 3.0 * d * z ** 2 + 2.0 * center["c"] * z + center["a"]
-        d2x = 6.0 * d * z + 2.0 * center["c"]
-    elif zm is not None:
-        slope = 2.0 * center["lane_c"] * z + center["lane_a"]
-        d2x = 2.0 * center["lane_c"]
-    else:
-        slope = 2.0 * center["c"] * z + center["a"]
-        d2x = 2.0 * center["c"]
-    kappa = d2x / (1.0 + slope ** 2) ** 1.5
+    """Curvatura con segno ISO [1/m] (+ curva a sinistra, - a destra) e raggio [m] alla quota z."""
+    slope = 2.0 * center["c"] * z + center["a"]
+    d2x = 2.0 * center["c"]
+    kappa = -d2x / (1.0 + slope ** 2) ** 1.5
     radius = 1.0 / abs(kappa) if abs(kappa) > 1e-6 else 1e6
     return float(kappa), float(min(radius, 1e6))
 
 
-def lookahead_point(center, lookahead=LOOKAHEAD_M):
-    z = np.linspace(CAM_DRAW_START_Z_M, Z_RANGE[1], 250)
+def lookahead_point(center, lookahead=LOOKAHEAD_M, rear_axle_z=REAR_AXLE_Z_M):
+    """Punto target (x_la, z_la) in coordinate BEV sulla centerline reale a distanza `lookahead`
+    dall'asse posteriore (0, rear_axle_z)."""
+    z = np.linspace(CAM_DRAW_START_Z_M, Z_RANGE[1], 400)
     x = eval_centerline(center, z)
-    ok = np.flatnonzero(np.hypot(x, z - EGO_Z_M) >= lookahead)
-    i = int(ok[0]) if len(ok) else len(z) - 1
-    return float(x[i]), float(z[i])
+    dist = np.hypot(x, z - rear_axle_z)
+    ok = np.flatnonzero(dist >= lookahead)
+    if not len(ok):
+        return float(x[-1]), float(z[-1])
+    i = int(ok[0])
+    if i == 0:
+        return float(x[0]), float(z[0])
+    d0, d1 = float(dist[i - 1]), float(dist[i])
+    t = (lookahead - d0) / (d1 - d0) if d1 > d0 else 0.0
+    x_la = float(x[i - 1] + t * (x[i] - x[i - 1]))
+    z_la = float(z[i - 1] + t * (z[i] - z[i - 1]))
+    return x_la, z_la
 
 
-def draw_prediction(img, M_inv, center, target):
-    z = np.linspace(CAM_DRAW_START_Z_M, Z_RANGE[1], 300)
-    x = eval_centerline(center, z)
-    pts_uv = project_bev_xz(x, z, M_inv)
+def pure_pursuit_steering(target, center=None, wheelbase=WHEELBASE_M, rear_axle_z=REAR_AXLE_Z_M, cog_z=COG_Z_M):
+    """Calcola lo steering angle alle ruote anteriori con Pure Pursuit (sez. 5.2.1) e gli errori
+    in coordinate del path (sez. 5.2.2: e_cog, e_la, delta_psi, rho_t).
+    Convenzione ISO/appunti: X in avanti, Y a sinistra -> valori > 0 a sinistra, < 0 a destra."""
+    x_bev, z_bev = float(target[0]), float(target[1])
+    x_iso = z_bev - float(rear_axle_z)      # distanza longitudinale dall'asse posteriore [m]
+    y_iso = -x_bev                          # scostamento laterale al lookahead (+ sinistra, - destra) [m]
+    d_la = float(np.hypot(x_iso, y_iso))
+
+    # Errori in coordinate del path al baricentro CoG (sez. 5.2.2.2-5.2.2.6)
+    e_cog = 0.0
+    delta_psi_rad = 0.0
+    rho_t = 0.0
+    if center is not None:
+        zc = float(cog_z)
+        x_cog = float(eval_centerline(center, zc))
+        slope_cog = float(2.0 * center["c"] * zc + center["a"])
+        delta_psi_rad = float(np.arctan(-slope_cog))
+        e_cog = float(-x_cog * np.cos(delta_psi_rad))
+        rho_t, _ = curvature_at(center, z_bev)
+
+    if d_la < 1e-6:
+        return dict(delta_rad=0.0, delta_deg=0.0, alpha_rad=0.0, alpha_deg=0.0,
+                    d_la=0.0, kappa=0.0, radius_m=float("inf"), x_iso=0.0, y_iso=0.0,
+                    e_la=0.0, e_cog=e_cog, delta_psi_rad=delta_psi_rad,
+                    delta_psi_deg=float(np.degrees(delta_psi_rad)), rho_t=rho_t)
+    alpha_rad = float(np.arctan2(y_iso, x_iso))
+    kappa = float((2.0 * y_iso) / (d_la ** 2))
+    delta_rad = float(np.arctan(wheelbase * kappa))
+    radius_m = float(1.0 / abs(kappa)) if abs(kappa) > 1e-6 else float("inf")
+    return dict(
+        delta_rad=delta_rad,
+        delta_deg=float(np.degrees(delta_rad)),
+        alpha_rad=alpha_rad,
+        alpha_deg=float(np.degrees(alpha_rad)),
+        d_la=d_la,
+        kappa=kappa,
+        radius_m=radius_m,
+        x_iso=float(x_iso),
+        y_iso=float(y_iso),
+        e_la=float(y_iso),
+        e_cog=e_cog,
+        delta_psi_rad=delta_psi_rad,
+        delta_psi_deg=float(np.degrees(delta_psi_rad)),
+        rho_t=float(rho_t),
+    )
+
+
+def draw_prediction(img, M_inv, center, target, steering=None):
     h, w = img.shape[:2]
-    inside = (pts_uv[:, 0] >= 0) & (pts_uv[:, 0] < w) & (pts_uv[:, 1] >= 0) & (pts_uv[:, 1] < h)
-    if inside.sum() >= 2:
-        cv2.polylines(img, [pts_uv[inside].astype(np.int32)], False, (0, 0, 255), 3, cv2.LINE_AA)
+
+    # 1) Mezzeria geometrica reale della corsia (blu)
+    z_lane = np.linspace(Z_RANGE[0], Z_RANGE[1], 250)
+    x_lane = eval_centerline(center, z_lane)
+    pts_lane = project_bev_xz(x_lane, z_lane, M_inv)
+    in_lane = (pts_lane[:, 0] >= 0) & (pts_lane[:, 0] < w) & (pts_lane[:, 1] >= 0) & (pts_lane[:, 1] < h)
+    if in_lane.sum() >= 2:
+        cv2.polylines(img, [pts_lane[in_lane].astype(np.int32)], False, (0, 0, 255), 3, cv2.LINE_AA)
+
+    # 2) Arco circolare Pure Pursuit dall'auto fino al punto di lookahead (ciano)
+    if steering is not None and target[1] > CAM_DRAW_START_Z_M:
+        k_bev = -steering["kappa"]
+        z_arc = np.linspace(CAM_DRAW_START_Z_M, float(target[1]), 150)
+        dz = z_arc - REAR_AXLE_Z_M
+        valid_arc = (k_bev * dz) ** 2 < 1.0
+        if valid_arc.sum() >= 2:
+            dz_v = dz[valid_arc]
+            x_arc = (k_bev * dz_v ** 2) / (1.0 + np.sqrt(1.0 - (k_bev * dz_v) ** 2))
+            pts_arc = project_bev_xz(x_arc, z_arc[valid_arc], M_inv)
+            in_arc = (pts_arc[:, 0] >= 0) & (pts_arc[:, 0] < w) & (pts_arc[:, 1] >= 0) & (pts_arc[:, 1] < h)
+            if in_arc.sum() >= 2:
+                cv2.polylines(img, [pts_arc[in_arc].astype(np.int32)], False, (0, 230, 255), 3, cv2.LINE_AA)
+
+    # 3) Punto di lookahead rosso sulla mezzeria reale
     u, v = project_bev_xz([target[0]], [target[1]], M_inv)[0]
     if 0 <= u < w and 0 <= v < h:
         cv2.circle(img, (int(u), int(v)), 8, (255, 0, 0), -1, cv2.LINE_AA)
         cv2.circle(img, (int(u), int(v)), 10, (255, 255, 255), 1, cv2.LINE_AA)
+
+    # 4) HUD compatto in alto a sinistra: sterzo Pure Pursuit + errori laterali (sez. 5.2.1-5.2.2)
+    if steering is not None:
+        deg = steering["delta_deg"]
+        direction = "L" if deg > 0.15 else ("R" if deg < -0.15 else "STRAIGHT")
+        r_m = steering["radius_m"]
+        r_txt = f"{r_m:.0f}m" if np.isfinite(r_m) and r_m < 1000.0 else "inf"
+        line1 = f"Steer: {deg:+.2f} deg ({direction})"
+        line2 = f"d_la={steering['d_la']:.1f}m  alpha={steering['alpha_deg']:+.1f}deg  R={r_txt}"
+        line3 = f"e_cog={steering['e_cog']:+.2f}m  e_la={steering['e_la']:+.2f}m  dpsi={steering['delta_psi_deg']:+.1f}deg"
+
+        font = cv2.FONT_HERSHEY_SIMPLEX
+        (w1, h1), _ = cv2.getTextSize(line1, font, 0.62, 2)
+        (w2, h2), _ = cv2.getTextSize(line2, font, 0.46, 1)
+        (w3, h3), _ = cv2.getTextSize(line3, font, 0.46, 1)
+        box_w = min(max(w1, w2, w3) + 20, w - 24)
+        box_h = min(h1 + h2 + h3 + 34, h - 24)
+        x0, y0 = 12, 12
+        roi = img[y0:y0 + box_h, x0:x0 + box_w]
+        bg = np.zeros_like(roi)
+        img[y0:y0 + box_h, x0:x0 + box_w] = cv2.addWeighted(roi, 0.35, bg, 0.65, 0)
+        cv2.rectangle(img, (x0, y0), (x0 + box_w, y0 + box_h), (0, 230, 255), 1)
+        cv2.putText(img, line1, (x0 + 10, y0 + h1 + 8), font, 0.62, (255, 255, 255), 2, cv2.LINE_AA)
+        cv2.putText(img, line2, (x0 + 10, y0 + h1 + h2 + 17), font, 0.46, (210, 235, 255), 1, cv2.LINE_AA)
+        cv2.putText(img, line3, (x0 + 10, y0 + h1 + h2 + h3 + 26), font, 0.46, (210, 255, 225), 1, cv2.LINE_AA)
 
 
 # ---------------- disegno e prospettiva ----------------
@@ -915,10 +1050,11 @@ def lane_fitting(img_tresh, img, M_inv, guide=None):
     if ego_turn_bay is not None and a_ref is not None and a_ref - ego_turn_bay["a"] > DIR_AGREE:
         a_ref = ego_turn_bay["a"]
 
-    # 3) Estrazione rette candidate (voto guidato da a_ref, ripiego RANSAC) e upgrade curve marcate
-    cands = vote_candidates(pts, a_ref) if a_ref is not None else []
-    if not cands:
-        cands = find_candidates(pts, slope_ref=a_ref)
+    # 3) Estrazione rette candidate: RANSAC adattivo come metodo primario,
+    #    voto direzionale solo come ripiego se RANSAC non trova candidati, poi upgrade parabolico
+    cands = find_candidates(pts, slope_ref=a_ref)
+    if not cands and a_ref is not None:
+        cands = vote_candidates(pts, a_ref)
     if not cands and a_ref is not None:
         cands = find_candidates(pts)
     upgrade_curved_cands(cands, pts)
@@ -934,7 +1070,7 @@ def lane_fitting(img_tresh, img, M_inv, guide=None):
     if guided and not guide_trusted and a_ref is not None:
         a_road = mask_direction(road_gl, road_gr)
         if a_road is not None and 0.5 * SLOPE_TOL < abs(a_road - a_ref) <= DIR_AGREE:
-            cands_r = vote_candidates(pts, a_road)
+            cands_r = find_candidates(pts, slope_ref=a_road)
             if cands_r and max(c["w_inl"] for c in cands_r) >= W_SUPPORT_CAP and max(c["w_inl"] for c in cands_r) > max((c["w_inl"] for c in cands), default=0.0):
                 a_ref, cands = a_road, cands_r
                 upgrade_curved_cands(cands, pts)
@@ -1092,7 +1228,7 @@ def lane_fitting(img_tresh, img, M_inv, guide=None):
                 return -np.inf, 0.0, 0.0
 
         g_pen = 0.0
-        if use_guide and guided:
+        if use_guide and guided and tag_h != "mask-curve:lane":
             dl, dr = abs(xl - x_at(gl)), abs(xr - x_at(gr))
             if (dl > GUIDE_REJECT_M and not (strong_pair and not strong_hits[0])) or (dr > GUIDE_REJECT_M and not (strong_pair and not strong_hits[1])):
                 return -np.inf, 0.0, 0.0
@@ -1209,8 +1345,9 @@ def lane_fitting(img_tresh, img, M_inv, guide=None):
         center = ego_centerline(curved)
         kappa, radius = curvature_at(center, Z_RANGE[0])
         target = lookahead_point(center)
-        out.update(center=center, curvature=kappa, radius=radius, target=target)
-        draw_prediction(out["overlay"], M_inv, center, target)
+        steering = pure_pursuit_steering(target, center=center)
+        out.update(center=center, curvature=kappa, radius=radius, target=target, steering=steering)
+        draw_prediction(out["overlay"], M_inv, center, target, steering=steering)
     return out
 
 

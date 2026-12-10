@@ -120,13 +120,18 @@ def execute(img_idx, img_type):
     if in_lane_obs:
         closest = in_lane_obs[0]
         obs_txt += f" [IN LANE: {closest['cls']} @ {closest['distance_m']:.1f}m]"
+    if "steering" in out:
+        st = out["steering"]
+        steer_txt = f", steer: {st['delta_deg']:+.2f} deg (e_cog: {st['e_cog']:+.2f}m, e_la: {st['e_la']:+.2f}m, dpsi: {st['delta_psi_deg']:+.1f}deg)"
+    else:
+        steer_txt = ""
 
     base_vis = out["overlay"] if "overlay" in out else img
     final_vis = od.draw_obstacles(base_vis, obstacles)
 
     if "overlay" in out:
         cv2.imwrite(str(OUT_DIR / f"{stem}_overlay.png"), cv2.cvtColor(final_vis, cv2.COLOR_RGB2BGR))
-        print(f"type: {img_type}, img: {img_idx}, ego found, estimated side: {out['stimata']}{iou_txt}{obs_txt}")
+        print(f"type: {img_type}, img: {img_idx}, ego found, estimated side: {out['stimata']}{steer_txt}{iou_txt}{obs_txt}")
     else:
         if obstacles:
             cv2.imwrite(str(OUT_DIR / f"{stem}_overlay.png"), cv2.cvtColor(final_vis, cv2.COLOR_RGB2BGR))
