@@ -2,5 +2,4 @@ __pycache__/
 *.pyc
 .venv/
 .idea/
-debug_images
-Antigravity
+debug_images/

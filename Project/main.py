@@ -1,6 +1,7 @@
 import matplotlib
 matplotlib.use("Agg")  # file-only backend: no popup windows
 
+import csv
 import glob
 from pathlib import Path
 import cv2
@@ -35,15 +36,47 @@ if OUT_DIR.is_dir() and next(OUT_DIR.iterdir(), None) is None:
 SINGLE = None
 TYPE = 0        # 0 = um, 1 = umm, 2 = uu
 ALL = True      # True to process all the images (um, umm, uu)
-DEBUG = not ALL and SINGLE is not None  # full debug images only when few images are processed
+DEBUG = not ALL and SINGLE is not None   # full debug images only when few images are processed
+if SET == 'training':
+    wrong = { # none wrong
+        "um": [],
+        "umm": [],
+        "uu":[]
+    }
+else:
+    wrong = {
+        "um": [74],
+        "umm": [3, 47],
+        "uu": [84],
+    }
 
-wrong = {
-    "um": [],
-    "umm": [],
-    "uu": [],
-}
-
+marks = {}          # type -> [(img_idx, interior marking support)]
 supports = {}       # type -> [(img_idx, max candidate support)]
+steering_rows = []  # righe per il report CSV con steering angle, errori laterali e ostacoli
+
+CSV_FIELDS = (
+    "set",
+    "type",
+    "image",
+    "ego_found",
+    "method",
+    "delta_wheel_rad",
+    "delta_wheel_deg",
+    "steering_wheel_deg",
+    "direction",
+    "d_la_m",
+    "x_la_iso_m",
+    "y_la_iso_m",
+    "alpha_deg",
+    "radius_m",
+    "kappa_arc_1_m",
+    "e_cog_m",
+    "e_la_m",
+    "delta_psi_deg",
+    "rho_t_1_m",
+    "in_lane_obs",
+    "in_lane_obs_dist_m",
+)
 
 # Inizializza detector COCO (torchvision) una sola volta
 detector = od.ObstacleDetector(conf=0.5)
@@ -72,7 +105,24 @@ def ego_width_stats():
         print(f"[{img_type}] narrowing = {[r[0] for r in res if r[1] - r[2] > 1.0]}")
 
 
+def save_steering_csv(out_path=None):
+    if not steering_rows:
+        return
+    csv_path = out_path if out_path is not None else (OUT_DIR / f"steering_{SET}.csv")
+    with open(csv_path, "w", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=CSV_FIELDS)
+        writer.writeheader()
+        writer.writerows(steering_rows)
+    print(f"Saved steering CSV ({len(steering_rows)} rows): {csv_path}")
+
+
 def report():
+    for t, res in marks.items():
+        m = np.array([r[1] for r in res if r[1] >= 0])
+        if len(m):
+            print(f"[{t}] interior marking support: min {m.min():.0f}, p25 {np.percentile(m, 25):.0f}, median {np.median(m):.0f}, p75 {np.percentile(m, 75):.0f}, max {m.max():.0f}; "
+                  f"{(m < lf.MARKING_MIN_SUPPORT).sum()}/{len(m)} under the gate ({lf.MARKING_MIN_SUPPORT:.0f})")
+    print()
     for t, res in supports.items():
         m = np.array([r[1] for r in res])
         print(f"[{t}] max candidate support: min {m.min():.0f}, p25 {np.percentile(m, 25):.0f}, median {np.median(m):.0f}, p75 {np.percentile(m, 75):.0f}, max {m.max():.0f}")
@@ -113,6 +163,9 @@ def execute(img_idx, img_type):
         iou_txt += f", road_frac: {out['road_frac']:.2f}" + (f" [ALT: {out['alt']}]" if out.get("alt") else "")
     sup = out.get("supports", [])
     supports.setdefault(img_type, []).append((img_idx, sup[0] if sup else 0.0))
+    ms = out.get("marking_support")
+    marks.setdefault(img_type, []).append((img_idx, -1.0 if ms is None else ms))
+    iou_txt += f", marks: {'n/a' if ms is None else f'{ms:.0f}'}" + (" [NO MARKS]" if out.get("no_marks") else "")
     src = (out.get("guide") or {}).get("source")
     iou_txt += f", guide: {src}, supp: [{', '.join(f'{s:.0f}' for s in sup[:3])}]"
 
@@ -124,7 +177,34 @@ def execute(img_idx, img_type):
         st = out["steering"]
         steer_txt = f", steer: {st['delta_deg']:+.2f} deg (e_cog: {st['e_cog']:+.2f}m, e_la: {st['e_la']:+.2f}m, dpsi: {st['delta_psi_deg']:+.1f}deg)"
     else:
+        st = None
         steer_txt = ""
+
+    closest_obs = in_lane_obs[0] if in_lane_obs else None
+    r_m = st["radius_m"] if st is not None else None
+    steering_rows.append({
+        "set": SET,
+        "type": img_type,
+        "image": stem,
+        "ego_found": "overlay" in out,
+        "method": out.get("alt") or "",
+        "delta_wheel_rad": f"{st['delta_rad']:.5f}" if st else "",
+        "delta_wheel_deg": f"{st['delta_deg']:.3f}" if st else "",
+        "steering_wheel_deg": f"{st['steering_wheel_deg']:.2f}" if st else "",
+        "direction": st["direction"] if st else "",
+        "d_la_m": f"{st['d_la']:.3f}" if st else "",
+        "x_la_iso_m": f"{st['x_iso']:.3f}" if st else "",
+        "y_la_iso_m": f"{st['y_iso']:.3f}" if st else "",
+        "alpha_deg": f"{st['alpha_deg']:.3f}" if st else "",
+        "radius_m": (f"{r_m:.2f}" if np.isfinite(r_m) else "inf") if st else "",
+        "kappa_arc_1_m": f"{st['kappa']:.6f}" if st else "",
+        "e_cog_m": f"{st['e_cog']:.3f}" if st else "",
+        "e_la_m": f"{st['e_la']:.3f}" if st else "",
+        "delta_psi_deg": f"{st['delta_psi_deg']:.3f}" if st else "",
+        "rho_t_1_m": f"{st['rho_t']:.6f}" if st else "",
+        "in_lane_obs": closest_obs["cls"] if closest_obs else "",
+        "in_lane_obs_dist_m": f"{closest_obs['distance_m']:.2f}" if closest_obs else "",
+    })
 
     base_vis = out["overlay"] if "overlay" in out else img
     final_vis = od.draw_obstacles(base_vis, obstacles)
@@ -136,7 +216,6 @@ def execute(img_idx, img_type):
         if obstacles:
             cv2.imwrite(str(OUT_DIR / f"{stem}_overlay.png"), cv2.cvtColor(final_vis, cv2.COLOR_RGB2BGR))
         print(f"type: {img_type}, img: {img_idx}, no lane found. Points: {len(out['pts'])}; candidates: {len(out['candidates'])}{iou_txt}{obs_txt}")
-
 
 if ALL:
     for type, max_img_idx in list(OPTIONS.items()):
@@ -160,4 +239,5 @@ else:
         execute(SINGLE, type)
 
 
+save_steering_csv()
 report()
